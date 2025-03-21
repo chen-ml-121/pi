@@ -28,8 +28,6 @@ def _parse_image(image) -> np.ndarray:
         image = einops.rearrange(image, "c h w -> h w c")
     return image
 
-    return image
-
 
 @dataclasses.dataclass(frozen=True)
 class QingloongInputs(transforms.DataTransformFn):
