@@ -27,9 +27,7 @@ def _parse_image(image) -> np.ndarray:
     if image.shape[0] == 3:
         image = einops.rearrange(image, "c h w -> h w c")
     return image
-
-    return image
-
+    
 
 @dataclasses.dataclass(frozen=True)
 class QingloongInputs(transforms.DataTransformFn):
