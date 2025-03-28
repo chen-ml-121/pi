@@ -25,6 +25,7 @@ def load_h5_data(data):
 
 def main(
     dataset_file: str,
+    repo_id : str,
     push_to_hub: bool = False,
     load_count: int = -1,
 ):
@@ -56,7 +57,7 @@ def main(
 
     # Create LeRobot dataset, defining features. Adjust shapes according to your actual data
     dataset = LeRobotDataset.create(
-        repo_id="pick"+"/"+f"{action_name}_{obj_name}",
+        repo_id=repo_id+"/"+f"{action_name}_{obj_name}",
         robot_type="fetch",
         fps=10,
         features={

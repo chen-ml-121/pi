@@ -20,7 +20,7 @@ import openpi.models.tokenizer as _tokenizer
 import openpi.policies.aloha_policy as aloha_policy
 import openpi.policies.droid_policy as droid_policy
 import openpi.policies.libero_policy as libero_policy
-import openpi.policies.qingloong_policy as qingloong_policy
+import openpi.policies.fetch_policy as fetch_policy
 import openpi.shared.download as _download
 import openpi.shared.normalize as _normalize
 import openpi.training.optimizer as _optimizer
@@ -325,14 +325,12 @@ class LeRobotLiberoDataConfig(DataConfigFactory):
 
 
 @dataclasses.dataclass(frozen=True)
-class LeRobotQingloongDataConfig(DataConfigFactory):
+class LeRobotFetchDataConfig(DataConfigFactory):
     """
     This config is used to configure transforms that are applied at various parts of the data pipeline.
     For your own dataset, you can copy this class and modify the transforms to match your dataset based on the
     comments below.
     """
-    # Action keys that will be used to read the action sequence from the dataset.
-    action_sequence_keys: Sequence[str] = ("action",)
 
     use_delta_joint_actions: bool = True
 
@@ -354,13 +352,10 @@ class LeRobotQingloongDataConfig(DataConfigFactory):
             inputs=[
                 _transforms.RepackTransform(
                     {
-                        "images": {
-                            "front": "observation.images.front",
-                            "left": "observation.images.left",
-                            "right": "observation.images.right",
-                        },
-                        "state": "observation.state",
-                        "actions": "action",
+                        "image": "image",
+                        "wrist_image": "wrist_image",
+                        "state": "state",
+                        "actions": "actions",
                         "prompt": "prompt",
                     }
                 )
@@ -373,8 +368,8 @@ class LeRobotQingloongDataConfig(DataConfigFactory):
         # how to modify the transforms to match your dataset. Once you created your own transforms, you can
         # replace the transforms below with your own.
         data_transforms = _transforms.Group(
-            inputs=[qingloong_policy.QingloongInputs(action_dim=model_config.action_dim, model_type=model_config.model_type)],
-            outputs=[qingloong_policy.QingloongOutputs()],
+            inputs=[fetch_policy.FetchInputs(action_dim=model_config.action_dim, model_type=model_config.model_type)],
+            outputs=[fetch_policy.FetchOutputs()],
         )
 
         # One additional data transform: pi0 models are trained on delta actions (relative to the first
@@ -390,7 +385,7 @@ class LeRobotQingloongDataConfig(DataConfigFactory):
         # TODO(karl): comment this out once we have updated the Libero checkpoints to not use
         # the delta action transform
         if self.use_delta_joint_actions:
-            delta_action_mask = _transforms.make_bool_mask(7, -1, 7, -1)
+            delta_action_mask = _transforms.make_bool_mask(13)
             data_transforms = data_transforms.push(
                 inputs=[_transforms.DeltaActions(delta_action_mask)],
                 outputs=[_transforms.AbsoluteActions(delta_action_mask)],
@@ -406,7 +401,6 @@ class LeRobotQingloongDataConfig(DataConfigFactory):
             repack_transforms=repack_transform,
             data_transforms=data_transforms,
             model_transforms=model_transforms,
-            action_sequence_keys=self.action_sequence_keys,
         )
 
 
@@ -501,18 +495,18 @@ class TrainConfig:
 # Use `get_config` if you need to get a config by name in your code.
 _CONFIGS = [
     TrainConfig(
-        name="pi0_qingloong_lora",
+        name="pi0_fetch_lora",
         model=pi0.Pi0Config(paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"),
-        data=LeRobotQingloongDataConfig(
-            repo_id="openloong_pick_4680_0227",
+        data=LeRobotFetchDataConfig(
+            repo_id="place/place_bowl",
             base_config=DataConfig(
                 local_files_only=True,  # Set to True for local-only datasets.
                 prompt_from_task=True,
             ),
-            use_delta_joint_actions=False
+            use_delta_joint_actions=True
         ),
         weight_loader=weight_loaders.CheckpointWeightLoader("/data/model/openpi-assets/checkpoints/pi0_base/params"),
-        num_train_steps=3000,
+        num_train_steps=35000,
         freeze_filter=pi0.Pi0Config(
             paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"
         ).get_freeze_filter(),
