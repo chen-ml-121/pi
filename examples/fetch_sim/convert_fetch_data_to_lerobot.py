@@ -106,11 +106,8 @@ def main(
         print(f"Processing episode {eps_id} with {eps_len} frames")
 
         obs = trajectory["obs"]
-        qposs = np.array(obs["agent"]["qpos"], dtype=np.float32)  # [T+1, 12]
+        qpos = np.array(obs["agent"]["qpos"], dtype=np.float32)  # [T+1, 12]
         qvels = np.array(obs["agent"]["qvel"], dtype=np.float32)  # [T+1, 12]
-        gripper = np.array(obs["extra"]["is_grasped"], dtype=np.float32)  # [T+1]
-        gripper = gripper.reshape(-1, 1)
-        states = np.concatenate((qposs, gripper), axis=1)
 
         images = obs["sensor_data"]["fetch_head"]["rgb"]  # img_dim: (T+1, 128, 128, 3)
         wrist_images = obs["sensor_data"]["fetch_hand"]["rgb"]
@@ -119,7 +116,7 @@ def main(
         for i in range(eps_len):
             tmp_image = images[i] if "fetch_head" in obs["sensor_data"] else np.zeros((128, 128, 3), dtype=np.uint8)
             tmp_wrist_image = wrist_images[i] if "fetch_hand" in obs["sensor_data"] else np.zeros((128, 128, 3), dtype=np.uint8)
-            tmp_state = states[i] if "agent" in obs else np.zeros(13, dtype=np.float32)
+            tmp_state = qpos[i] if "agent" in obs else np.zeros(13, dtype=np.float32)
             tmp_state_v = qvels[i] if "agent" in obs else np.zeros(12, dtype=np.float32)
             tmp_action = actions[i]
 

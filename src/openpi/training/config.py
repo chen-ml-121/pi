@@ -385,7 +385,7 @@ class LeRobotFetchDataConfig(DataConfigFactory):
         # TODO(karl): comment this out once we have updated the Libero checkpoints to not use
         # the delta action transform
         if self.use_delta_joint_actions:
-            delta_action_mask = _transforms.make_bool_mask(13)
+            delta_action_mask = _transforms.make_bool_mask(11, -1, -1)
             data_transforms = data_transforms.push(
                 inputs=[_transforms.DeltaActions(delta_action_mask)],
                 outputs=[_transforms.AbsoluteActions(delta_action_mask)],
@@ -498,7 +498,7 @@ _CONFIGS = [
         name="pi0_fetch_lora",
         model=pi0.Pi0Config(paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"),
         data=LeRobotFetchDataConfig(
-            repo_id="place/place_bowl",
+            repo_id="pick/pick_bowl",
             base_config=DataConfig(
                 local_files_only=True,  # Set to True for local-only datasets.
                 prompt_from_task=True,
@@ -506,7 +506,7 @@ _CONFIGS = [
             use_delta_joint_actions=True
         ),
         weight_loader=weight_loaders.CheckpointWeightLoader("/data/model/openpi-assets/checkpoints/pi0_base/params"),
-        num_train_steps=35000,
+        num_train_steps=50000,
         freeze_filter=pi0.Pi0Config(
             paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"
         ).get_freeze_filter(),
