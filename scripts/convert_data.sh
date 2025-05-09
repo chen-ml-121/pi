@@ -6,12 +6,14 @@ base_dir="/data/vla_dataset/mshab_data/data/scene_datasets/replica_cad_dataset/r
 
 # Define all task directories
 task_dirs=(
-    "tidy_house/pick"
-    "tidy_house/place"
-    "set_table/close"
-    "set_table/pick"
-    "set_table/place"
-    "set_table/open"
+    "prepare_groceries/pick"
+    # "prepare_groceries/place"
+    # "tidy_house/pick"
+    # "tidy_house/place"
+    # "set_table/close"
+    # "set_table/pick"
+    # "set_table/place"
+    # "set_table/open"
 )
 
 # Process each directory
@@ -19,8 +21,9 @@ for task_dir in "${task_dirs[@]}"; do
     full_dir="${base_dir}${task_dir}"
     echo "Processing directory: $full_dir"
     
-    # Use the task_dir directly as repo_id (e.g., "tidy_house/pick")
-    repo_id="$task_dir"
+    # Use the task_dir directly as repo_id (e.g., "tidy_house_pick")
+    repo_id=$(echo "$task_dir" | sed 's#^/##; s#/#_#g')
+    echo "Using repo_id: $repo_id"
     
     # Process each .h5 file in the directory
     for h5_file in "$full_dir"/*.h5; do

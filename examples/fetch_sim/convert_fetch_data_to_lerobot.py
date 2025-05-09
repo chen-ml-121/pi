@@ -8,6 +8,7 @@ import re
 from mani_skill.utils import sapien_utils
 from mani_skill.utils import common
 from mani_skill.utils.io_utils import load_json
+# import pdb
 
 
 def load_h5_data(data):
@@ -73,19 +74,14 @@ def main(
             },
             "state": {
                 "dtype": "float32",
-                "shape": (13,),  # Adjust dimension according to actual state vector
+                "shape": (30,),
                 "names": ["state"],
             },
             "actions": {
                 "dtype": "float32",
-                "shape": (13,),  # Adjust dimension according to actual action vector
+                "shape": (13,),
                 "names": ["actions"],
             },
-            "state_v": {
-                "dtype": "float32",
-                "shape": (12,),  # Adjust dimension according to actual state vector
-                "names": ["state_v"],
-            }
         },
         image_writer_threads=10,
         image_writer_processes=5,
@@ -107,42 +103,41 @@ def main(
 
         obs = trajectory["obs"]
         qpos = np.array(obs["agent"]["qpos"], dtype=np.float32)  # [T+1, 12]
-        qvels = np.array(obs["agent"]["qvel"], dtype=np.float32)  # [T+1, 12]
+        tcp_pose_wrt_base = np.array(obs["extra"]["tcp_pose_wrt_base"], dtype=np.float32)  # [T+1, 7]
+        obj_pose_wrt_base = np.array(obs["extra"]["obj_pose_wrt_base"], dtype=np.float32)  # [T+1, 7]
+        goal_pose_wrt_base = np.array(obs["extra"]["goal_pos_wrt_base"], dtype=np.float32)  # [T+1, 3]
+        is_grasped_float = obs["extra"]["is_grasped"].astype(np.float32)[:, np.newaxis]  # (T+1, 1)
+        state = np.hstack([qpos, tcp_pose_wrt_base, obj_pose_wrt_base, goal_pose_wrt_base, is_grasped_float])  # [T+1, 30]
 
         images = obs["sensor_data"]["fetch_head"]["rgb"]  # img_dim: (T+1, 128, 128, 3)
         wrist_images = obs["sensor_data"]["fetch_hand"]["rgb"]
 
         # Iterate through each frame in the trajectory
         for i in range(eps_len):
-            tmp_image = images[i] if "fetch_head" in obs["sensor_data"] else np.zeros((128, 128, 3), dtype=np.uint8)
-            tmp_wrist_image = wrist_images[i] if "fetch_hand" in obs["sensor_data"] else np.zeros((128, 128, 3), dtype=np.uint8)
-            tmp_state = qpos[i] if "agent" in obs else np.zeros(13, dtype=np.float32)
-            tmp_state_v = qvels[i] if "agent" in obs else np.zeros(12, dtype=np.float32)
+            tmp_image = images[i]
+            tmp_wrist_image = wrist_images[i]
+            tmp_state = state[i]
             tmp_action = actions[i]
-
-            if tmp_action.shape != (13,):
-                raise ValueError(f"Expected actions shape (13,), got {tmp_action.shape}")
 
             # Add current frame data to LeRobot dataset
             dataset.add_frame({
-                "image": tmp_image,
-                "wrist_image": tmp_wrist_image,
                 "state": tmp_state,
                 "actions": tmp_action,
-                "state_v": tmp_state_v
+                "image": tmp_image,
+                "wrist_image": tmp_wrist_image,
             })
 
         dataset.save_episode(task=task_desc)
 
     # Consolidate dataset (merge all frames and generate index, statistics can be computed later)
-    dataset.consolidate(run_compute_stats=False)
+    dataset.consolidate(run_compute_stats=True)
 
     # Optional: Push dataset to Hugging Face Hub
     if push_to_hub:
         dataset.push_to_hub(
-            tags=["maniskill", "panda"],
-            private=False,
-            push_videos=True,
+            tags=["ManiSkill-HAB", "fetch-v1"],
+            private=True,
+            push_videos=False,
             license="apache-2.0",
         )
 
