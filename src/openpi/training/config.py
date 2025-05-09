@@ -384,12 +384,12 @@ class LeRobotFetchDataConfig(DataConfigFactory):
 
         # TODO(karl): comment this out once we have updated the Libero checkpoints to not use
         # the delta action transform
-        # if self.use_delta_joint_actions:
-        #     delta_action_mask = _transforms.make_bool_mask(-13)
-        #     data_transforms = data_transforms.push(
-        #         inputs=[_transforms.DeltaActions(delta_action_mask)],
-        #         outputs=[_transforms.AbsoluteActions(delta_action_mask)],
-        #     )
+        if self.use_delta_joint_actions:
+            delta_action_mask = _transforms.make_bool_mask(-13)
+            data_transforms = data_transforms.push(
+                inputs=[_transforms.DeltaActions(delta_action_mask)],
+                outputs=[_transforms.AbsoluteActions(delta_action_mask)],
+            )
 
         # Model transforms include things like tokenizing the prompt and action targets
         # You do not need to change anything here for your own dataset.
@@ -498,18 +498,45 @@ _CONFIGS = [
         name="pi0_fetch_lora",
         model=pi0.Pi0Config(paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"),
         data=LeRobotFetchDataConfig(
-            repo_id="pick/pick_bowl",
+            repo_id="prepare_groceries_pick/pick_bowl",
             base_config=DataConfig(
                 local_files_only=True,  # Set to True for local-only datasets.
                 prompt_from_task=True,
             ),
         ),
-        weight_loader=weight_loaders.CheckpointWeightLoader("/data/model/hairuo_pi0/pi0_fetch_lora/fetch_pick_bowl_0411/49999/params"),
-        num_train_steps=50000,
+        weight_loader=weight_loaders.CheckpointWeightLoader("/data/model/openpi-assets/checkpoints/pi0_base/params"),
+        num_train_steps=30000,
         freeze_filter=pi0.Pi0Config(
             paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"
         ).get_freeze_filter(),
         ema_decay=None,
+    ),
+    TrainConfig(
+        name="pi0_fast_fetch",
+        # Here is an example of loading a pi0-FAST model for full finetuning.
+        # Modify action_dim and action_horizon to match your dataset (action horizon is equal to
+        # the desired action chunk length).
+        # The max_token_len is the maximum number of (non-image) tokens the model can handle.
+        # This includes the tokenized prompt, proprioceptive state, and (FAST-tokenized) action tokens.
+        # Choosing this value too small may chop off tokens at the end of your sequence (the code will throw
+        # a warning), while choosing it too large will waste memory (since we pad each batch element to the
+        # max_token_len). A good rule of thumb is to use approx 180 for single-arm robots, and approx 250 for
+        # two-arm robots. Generally, err on the lower side here first, and potentially increase the value if
+        # you see many warnings being thrown during training.
+        model=pi0_fast.Pi0FASTConfig(action_dim=13, action_horizon=10, max_token_len=240),
+        data=LeRobotFetchDataConfig(
+            repo_id="prepare_groceries_pick/pick_bowl",
+            base_config=DataConfig(
+                local_files_only=True,  # Set to True for local-only datasets.
+                prompt_from_task=True,
+            ),
+        ),
+        freeze_filter=pi0_fast.Pi0FASTConfig(
+            action_dim=13, action_horizon=10, max_token_len=240, paligemma_variant="gemma_2b_lora"
+        ).get_freeze_filter(),       
+        # Note that we load the pi0-FAST base model checkpoint here.
+        weight_loader=weight_loaders.CheckpointWeightLoader("/data/model/openpi-assets/checkpoints/pi0_fast_base/params"),
+        num_train_steps=30_000,
     ),
     #
     # Inference Aloha configs.

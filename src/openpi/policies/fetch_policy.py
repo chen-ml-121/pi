@@ -10,7 +10,7 @@ from openpi.models import model as _model
 def make_fetch_example() -> dict:
     """Creates a random input example for the Libero policy."""
     return {
-        "observation/state": np.random.rand(12),
+        "observation/state": np.random.rand(30),
         "observation/image": np.random.randint(256, size=(128, 128, 3), dtype=np.uint8),
         "observation/wrist_image": np.random.randint(256, size=(128, 128, 3), dtype=np.uint8),
         "prompt": "do something",
@@ -51,7 +51,7 @@ class FetchInputs(transforms.DataTransformFn):
         # since the pi0-FAST action_dim = 7, which is < state_dim = 8, so pad is skipped.
         # Keep this for your own dataset, but if your dataset stores the proprioceptive input
         # in a different key than "observation/state", you should change it below.
-        state = transforms.pad_to_dim(data["state"][:12], self.action_dim)
+        state = transforms.pad_to_dim(data["state"], self.action_dim)
 
         # Possibly need to parse images to uint8 (H,W,C) since LeRobot automatically
         # stores as float32 (C,H,W), gets skipped for policy inference.

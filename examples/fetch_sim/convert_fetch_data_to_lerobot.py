@@ -44,7 +44,7 @@ def main(
     action_name = path_obj.parent.name  # e.g., "pick"
     file_stem = path_obj.stem  # e.g., "013_apple"
     obj_name = re.sub(r"^\d+_", "", file_stem)  # e.g., "apple"
-    task_desc = f"{action_name}_{obj_name}"  # e.g., "set_table: pick_apple"
+    task_desc = f"{action_name} {obj_name}"  # e.g., "set_table: pick_apple"
 
     json_file = dataset_file.replace(".h5", ".json")
     json_data = load_json(json_file)
