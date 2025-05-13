@@ -1,14 +1,25 @@
-import shutil
 import h5py
 import numpy as np
 from lerobot.common.datasets.lerobot_dataset import LEROBOT_HOME, LeRobotDataset
 import tyro
 from pathlib import Path
 import re
-from mani_skill.utils import sapien_utils
-from mani_skill.utils import common
-from mani_skill.utils.io_utils import load_json
-# import pdb
+from typing import Union
+import gzip
+import json
+
+
+def load_json(filename: Union[str, Path]):
+    filename = str(filename)
+    if filename.endswith(".gz"):
+        f = gzip.open(filename, "rt")
+    elif filename.endswith(".json"):
+        f = open(filename, "rt")
+    else:
+        raise RuntimeError(f"Unsupported extension: {filename}")
+    ret = json.loads(f.read())
+    f.close()
+    return ret
 
 
 def load_h5_data(data):
@@ -58,23 +69,24 @@ def main(
 
     # Create LeRobot dataset, defining features. Adjust shapes according to your actual data
     dataset = LeRobotDataset.create(
-        repo_id=repo_id+"/"+f"{action_name}_{obj_name}",
+        # repo_id=repo_id+"/"+f"{action_name}_{obj_name}",
+        repo_id=repo_id,
         robot_type="fetch",
         fps=10,
         features={
             "image": {
-                "dtype": "image",
-                "shape": (128, 128, 3),
+                "dtype": "video",
+                "shape": (480, 480, 3),
                 "names": ["height", "width", "channel"],
             },
             "wrist_image": {
-                "dtype": "image",
-                "shape": (128, 128, 3),
+                "dtype": "video",
+                "shape": (480, 480, 3),
                 "names": ["height", "width", "channel"],
             },
             "state": {
                 "dtype": "float32",
-                "shape": (30,),
+                "shape": (27,),
                 "names": ["state"],
             },
             "actions": {
@@ -83,9 +95,9 @@ def main(
                 "names": ["actions"],
             },
         },
-        image_writer_threads=10,
-        image_writer_processes=5,
+        use_videos=True
     )
+    dataset.start_image_writer(num_processes=4, num_threads=4)
 
     # Iterate through each episode (trajectory)
     for eps_id in range(load_count):
@@ -105,12 +117,11 @@ def main(
         qpos = np.array(obs["agent"]["qpos"], dtype=np.float32)  # [T+1, 12]
         tcp_pose_wrt_base = np.array(obs["extra"]["tcp_pose_wrt_base"], dtype=np.float32)  # [T+1, 7]
         obj_pose_wrt_base = np.array(obs["extra"]["obj_pose_wrt_base"], dtype=np.float32)  # [T+1, 7]
-        goal_pose_wrt_base = np.array(obs["extra"]["goal_pos_wrt_base"], dtype=np.float32)  # [T+1, 3]
         is_grasped_float = obs["extra"]["is_grasped"].astype(np.float32)[:, np.newaxis]  # (T+1, 1)
-        state = np.hstack([qpos, tcp_pose_wrt_base, obj_pose_wrt_base, goal_pose_wrt_base, is_grasped_float])  # [T+1, 30]
+        state = np.hstack([qpos, tcp_pose_wrt_base, obj_pose_wrt_base, is_grasped_float])  # [T+1, 30]
 
-        images = obs["sensor_data"]["fetch_head"]["rgb"]  # img_dim: (T+1, 128, 128, 3)
-        wrist_images = obs["sensor_data"]["fetch_hand"]["rgb"]
+        images = obs["sensor_data"]["fetch_head_cam2"]["rgb"]  # img_dim: (T+1, 480, 480, 3)
+        wrist_images = obs["sensor_data"]["fetch_hand_cam2"]["rgb"]
 
         # Iterate through each frame in the trajectory
         for i in range(eps_len):
@@ -127,7 +138,7 @@ def main(
                 "wrist_image": tmp_wrist_image,
             })
 
-        dataset.save_episode(task=task_desc)
+        dataset.save_episode(task=task_desc, encode_videos=True)
 
     # Consolidate dataset (merge all frames and generate index, statistics can be computed later)
     dataset.consolidate(run_compute_stats=True)
@@ -135,7 +146,7 @@ def main(
     # Optional: Push dataset to Hugging Face Hub
     if push_to_hub:
         dataset.push_to_hub(
-            tags=["ManiSkill-HAB", "fetch-v1"],
+            tags=["ManiSkill-HAB", "fetch-v2"],
             private=True,
             push_videos=False,
             license="apache-2.0",

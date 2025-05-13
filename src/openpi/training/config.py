@@ -523,7 +523,7 @@ _CONFIGS = [
         # max_token_len). A good rule of thumb is to use approx 180 for single-arm robots, and approx 250 for
         # two-arm robots. Generally, err on the lower side here first, and potentially increase the value if
         # you see many warnings being thrown during training.
-        model=pi0_fast.Pi0FASTConfig(action_dim=13, action_horizon=10, max_token_len=240),
+        model=pi0_fast.Pi0FASTConfig(action_dim=13, action_horizon=2, max_token_len=240),
         data=LeRobotFetchDataConfig(
             repo_id="prepare_groceries_pick/pick_bowl",
             base_config=DataConfig(
@@ -532,7 +532,7 @@ _CONFIGS = [
             ),
         ),
         freeze_filter=pi0_fast.Pi0FASTConfig(
-            action_dim=13, action_horizon=10, max_token_len=240, paligemma_variant="gemma_2b_lora"
+            action_dim=13, action_horizon=2, max_token_len=240, paligemma_variant="gemma_2b_lora"
         ).get_freeze_filter(),       
         # Note that we load the pi0-FAST base model checkpoint here.
         weight_loader=weight_loaders.CheckpointWeightLoader("/data/model/openpi-assets/checkpoints/pi0_fast_base/params"),

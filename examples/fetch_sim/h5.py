@@ -1,6 +1,6 @@
 import h5py
 
-file_path = '/data/vla_dataset/mshab_data/data/scene_datasets/replica_cad_dataset/rearrange-dataset/prepare_groceries/pick/004_sugar_box.h5'
+file_path = '/home/hairuo/mobile_benchmark/mshab_exps/gen_data_save_trajectories/prepare_groceries/pick/train/024_bowl/20250512_175040.h5'
 
 def print_h5_structure(item, indent=0):
     """
