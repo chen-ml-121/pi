@@ -1,6 +1,5 @@
 import h5py
-
-file_path = '/home/hairuo/mobile_benchmark/mshab_exps/gen_data_save_trajectories/prepare_groceries/pick/train/024_bowl/20250512_175040.h5'
+import argparse
 
 def print_h5_structure(item, indent=0):
     """
@@ -29,6 +28,13 @@ def print_h5_structure(item, indent=0):
         child = item[key]
         print_h5_structure(child, indent + 1)
 
+
+argparser = argparse.ArgumentParser(description='Print the structure of an HDF5 file')
+argparser.add_argument('--file_path', type=str, required=True,
+                          help='Path to the HDF5 file')
+args = argparser.parse_args()
+file_path = args.file_path
+
 # 打开HDF5文件并打印结构
 with h5py.File(file_path, 'r') as f:
-    print_h5_structure(f['traj_10'])
+    print_h5_structure(f)
