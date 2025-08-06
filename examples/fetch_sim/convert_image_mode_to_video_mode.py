@@ -5,27 +5,10 @@ from lerobot.common.datasets.lerobot_dataset import LEROBOT_HOME, LeRobotDataset
 import tyro
 from pathlib import Path
 import re
-from mani_skill.utils import sapien_utils
-from mani_skill.utils import common
-from mani_skill.utils.io_utils import load_json
 # import pdb
 
 
-def load_h5_data(data):
-    """
-    Recursively load all HDF5 datasets into memory.
-    """
-    out = {}
-    for k in data.keys():
-        if isinstance(data[k], h5py.Dataset):
-            out[k] = data[k][:]
-        else:
-            out[k] = load_h5_data(data[k])
-    return out
-
-
 def main(
-    dataset_file: str,
     repo_id : str,
     push_to_hub: bool = False,
     load_count: int = -1,
@@ -34,7 +17,6 @@ def main(
     Convert existing image-mode dataset to video-mode format.
 
     Args:
-      - dataset_file: Path to the existing image-mode dataset directory.
       - push_to_hub: Whether to push the converted dataset to Hugging Face Hub.
       - load_count: Number of trajectories to load, -1 means load all trajectories.
     """
