@@ -38,6 +38,7 @@ def load_h5_data(data):
 def main(
     dataset_file: str,
     repo_id : str,
+    task : str = "debug",
     push_to_hub: bool = False,
     load_count: int = -1,
 ):
@@ -134,7 +135,7 @@ def main(
                 "observation.images.wrist_image": tmp_wrist_image,
             })
 
-        dataset.save_episode(task="place apple", encode_videos=True)
+        dataset.save_episode(task=task, encode_videos=True)
 
     # Consolidate dataset (merge all frames and generate index, statistics can be computed later)
     dataset.consolidate(run_compute_stats=True)
