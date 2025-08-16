@@ -37,4 +37,4 @@ file_path = args.file_path
 
 # 打开HDF5文件并打印结构
 with h5py.File(file_path, 'r') as f:
-    print_h5_structure(f)
+    print_h5_structure(f['traj_1'])

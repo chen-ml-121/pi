@@ -51,12 +51,6 @@ def main(
     """
     # Open ManiSkill dataset h5 file and corresponding JSON file
     data = h5py.File(dataset_file, "r")
-    path_obj = Path(dataset_file)
-    task_name = path_obj.parent.parent.name  # e.g., "set_table"
-    action_name = path_obj.parent.name  # e.g., "pick"
-    file_stem = path_obj.stem  # e.g., "013_apple"
-    obj_name = re.sub(r"^\d+_", "", file_stem)  # e.g., "apple"
-    task_desc = f"{action_name} {obj_name}"  # e.g., "set_table: pick_apple"
 
     json_file = dataset_file.replace(".h5", ".json")
     json_data = load_json(json_file)
@@ -69,30 +63,29 @@ def main(
 
     # Create LeRobot dataset, defining features. Adjust shapes according to your actual data
     dataset = LeRobotDataset.create(
-        # repo_id=repo_id+"/"+f"{action_name}_{obj_name}",
         repo_id=repo_id,
         robot_type="fetch",
         fps=10,
         features={
-            "image": {
+            "observation.images.image": {
                 "dtype": "video",
-                "shape": (480, 480, 3),
+                "shape": (256, 256, 3),
                 "names": ["height", "width", "channel"],
             },
-            "wrist_image": {
+            "observation.images.wrist_image": {
                 "dtype": "video",
-                "shape": (480, 480, 3),
+                "shape": (256, 256, 3),
                 "names": ["height", "width", "channel"],
             },
-            "state": {
+            "observation.state": {
                 "dtype": "float32",
                 "shape": (27,),
                 "names": ["state"],
             },
-            "actions": {
+            "action": {
                 "dtype": "float32",
                 "shape": (13,),
-                "names": ["actions"],
+                "names": ["action"],
             },
         },
         use_videos=True
@@ -119,9 +112,12 @@ def main(
         obj_pose_wrt_base = np.array(obs["extra"]["obj_pose_wrt_base"], dtype=np.float32)  # [T+1, 7]
         is_grasped_float = obs["extra"]["is_grasped"].astype(np.float32)[:, np.newaxis]  # (T+1, 1)
         state = np.hstack([qpos, tcp_pose_wrt_base, obj_pose_wrt_base, is_grasped_float])  # [T+1, 30]
+        print(f"State shape: {state.shape}")
 
-        images = obs["sensor_data"]["fetch_head_cam2"]["rgb"]  # img_dim: (T+1, 480, 480, 3)
+        images = obs["sensor_data"]["fetch_head_cam2"]["rgb"]  # img_dim: (T+1, 256, 256, 3)
+        print(f"Image shape: {images.shape}")
         wrist_images = obs["sensor_data"]["fetch_hand_cam2"]["rgb"]
+        print(f"Wrist image shape: {wrist_images.shape}")
 
         # Iterate through each frame in the trajectory
         for i in range(eps_len):
@@ -132,13 +128,13 @@ def main(
 
             # Add current frame data to LeRobot dataset
             dataset.add_frame({
-                "state": tmp_state,
-                "actions": tmp_action,
-                "image": tmp_image,
-                "wrist_image": tmp_wrist_image,
+                "observation.state": tmp_state,
+                "action": tmp_action,
+                "observation.images.image": tmp_image,
+                "observation.images.wrist_image": tmp_wrist_image,
             })
 
-        dataset.save_episode(task=task_desc, encode_videos=True)
+        dataset.save_episode(task="place apple", encode_videos=True)
 
     # Consolidate dataset (merge all frames and generate index, statistics can be computed later)
     dataset.consolidate(run_compute_stats=True)
@@ -146,7 +142,7 @@ def main(
     # Optional: Push dataset to Hugging Face Hub
     if push_to_hub:
         dataset.push_to_hub(
-            tags=["ManiSkill-HAB", "fetch-v2"],
+            tags=["ManiSkill-HAB", "fetch-v3"],
             private=True,
             push_videos=False,
             license="apache-2.0",
