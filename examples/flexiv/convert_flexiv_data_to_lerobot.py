@@ -3,7 +3,6 @@ from pathlib import Path
 import shutil
 from typing import Literal
 import h5py
-from lerobot.common.datasets.lerobot_dataset import LEROBOT_HOME
 from lerobot.common.datasets.lerobot_dataset import LeRobotDataset
 import numpy as np
 import torch
@@ -67,9 +66,6 @@ def create_empty_dataset(
             "shape": (3, 480, 640),  # Channel-first format
             "names": ["channels", "height", "width"],
         }
-
-    if Path(LEROBOT_HOME / repo_id).exists():
-        shutil.rmtree(LEROBOT_HOME / repo_id)
 
     return LeRobotDataset.create(
         repo_id=repo_id,
@@ -137,6 +133,7 @@ def load_raw_episode_data(
 def populate_dataset(
     dataset: LeRobotDataset,
     hdf5_files: list[Path],
+    task: str,
     episodes: list[int] | None = None,
 ) -> LeRobotDataset:
     if episodes is None:
@@ -152,6 +149,7 @@ def populate_dataset(
             frame = {
                 "observation.state": state[i],
                 "action": action[i],
+                "task": task,
             }
 
             for camera, img_array in imgs_per_cam.items():
@@ -170,6 +168,7 @@ def port_flexiv_to_lerobot(
     raw_dir: Path,
     repo_id: str,
     raw_repo_id: str | None = None,
+    task: str = "DEBUG",
     *,
     episodes: list[int] | None = None,
     push_to_hub: bool = False,
@@ -200,6 +199,7 @@ def port_flexiv_to_lerobot(
     dataset = populate_dataset(
         dataset,
         hdf5_files,
+        task=task,
         episodes=episodes,
     )
     dataset.consolidate()
