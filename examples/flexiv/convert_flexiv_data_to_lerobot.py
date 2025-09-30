@@ -202,7 +202,6 @@ def port_flexiv_to_lerobot(
         task=task,
         episodes=episodes,
     )
-    dataset.consolidate()
 
     if push_to_hub:
         dataset.push_to_hub()
