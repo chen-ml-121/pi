@@ -811,7 +811,7 @@ _CONFIGS = [
         # Here you define the dataset you are training on. In this example we use the flexiv
         # dataset. For your own dataset, you can change the repo_id to point to your dataset.
         # Also modify the DataConfig to use the new config you made for your dataset above.
-        data=LeFlexivGripperDataConfig(
+        data=FlexivDataConfig(
             repo_id="insert_RAM_into_motherboard_vr_0928",
             base_config=DataConfig(
                 # This flag determines whether we load the prompt (i.e. the task instruction) from the
