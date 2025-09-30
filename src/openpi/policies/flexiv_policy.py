@@ -7,8 +7,8 @@ from openpi import transforms
 from openpi.models import model as _model
 
 
-def make_franka_example() -> dict:
-    """Creates a random input example for the franka policy."""
+def make_flexiv_example() -> dict:
+    """Creates a random input example for the flexiv policy."""
     return {
         "observation/state": np.random.rand(8),
         "observation/image": np.random.randint(256, size=(224, 224, 3), dtype=np.uint8),
@@ -27,7 +27,7 @@ def _parse_image(image) -> np.ndarray:
 
 
 @dataclasses.dataclass(frozen=True)
-class frankaInputs(transforms.DataTransformFn):
+class FlexivInputs(transforms.DataTransformFn):
     """
     This class is used to convert inputs to the model to the expected format. It is used for both training and inference.
 
@@ -84,7 +84,7 @@ class frankaInputs(transforms.DataTransformFn):
 
 
 @dataclasses.dataclass(frozen=True)
-class frankaOutputs(transforms.DataTransformFn):
+class FlexivOutputs(transforms.DataTransformFn):
     """
     This class is used to convert outputs from the model back the the dataset specific format. It is
     used for inference only.
@@ -95,6 +95,6 @@ class frankaOutputs(transforms.DataTransformFn):
     def __call__(self, data: dict) -> dict:
         # Only return the first N actions -- since we padded actions above to fit the model action
         # dimension, we need to now parse out the correct number of actions in the return dict.
-        # For franka, we only return the first 7 actions (since the rest is padding).
+        # For flexiv, we only return the first 7 actions (since the rest is padding).
         # For your own dataset, replace `7` with the action dimension of your dataset.
         return {"actions": np.asarray(data["actions"][:, :8])}
