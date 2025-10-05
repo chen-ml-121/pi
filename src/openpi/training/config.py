@@ -821,6 +821,7 @@ _CONFIGS = [
             ),
             extra_delta_transform=True,
         ),
+        checkpoint_base_dir="/mnt/shared-storage-user/internvla/Users/lhr/ckpt",
         # Here you define which pre-trained checkpoint you want to load to initialize the model.
         # This should match the model config you chose above -- i.e. in this case we use the pi0 base model.
         weight_loader=weight_loaders.CheckpointWeightLoader("/mnt/shared-storage-user/internvla/Users/lhr/model/openpi-assets/checkpoints/pi0_base/params/params/"),
@@ -849,6 +850,7 @@ _CONFIGS = [
             ),
             extra_delta_transform=True,
         ),
+        checkpoint_base_dir="/mnt/shared-storage-user/internvla/Users/lhr/ckpt",
         # Here you define which pre-trained checkpoint you want to load to initialize the model.
         # This should match the model config you chose above -- i.e. in this case we use the pi0 base model.
         weight_loader=weight_loaders.CheckpointWeightLoader("/home/liuhairuo/.cache/modelscope/hub/models/Spatialtemporal-AI/openpi-assets/checkpoints/pi0_base/params/params"),
@@ -964,6 +966,7 @@ _CONFIGS = [
             decay_steps=1_000_000,
             decay_lr=5e-5,
         ),
+        checkpoint_base_dir="/mnt/shared-storage-user/internvla/Users/lhr/ckpt",
         optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
         ema_decay=0.999,
         weight_loader=weight_loaders.CheckpointWeightLoader("/mnt/shared-storage-user/internvla/Users/lhr/model/openpi-assets/checkpoints/pi05_base/params/"),
