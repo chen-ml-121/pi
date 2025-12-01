@@ -6,7 +6,6 @@ from typing import Any, Dict, Union, TypeAlias
 
 import numpy as np
 import torch
-from scipy.spatial.transform import Rotation as R
 
 from openpi_client import base_policy as _base_policy
 
