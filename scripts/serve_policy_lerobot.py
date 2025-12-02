@@ -13,7 +13,7 @@ class Args:
     """Arguments for the serve_policy script."""
 
     # LeRobot checkpoint 路径
-    ckpt_path: str = "/home/zhihuan/lerobot/outputs/train/2025-11-26/23-27-15_jat/checkpoints/last/pretrained_model"
+    ckpt_path: str = None
     
     # 设备
     device: str = "cuda"

@@ -13,7 +13,6 @@ BasePolicy: TypeAlias = _base_policy.BasePolicy
 
 from lerobot.policies.jat.modeling_jat import JatPolicy
 from lerobot.policies.factory import make_pre_post_processors
-from lerobot.processor import PolicyAction
 
 
 # ==========================
@@ -83,7 +82,10 @@ class LeRobotPolicy(BasePolicy):
             形如 {\"actions\": np.ndarray 或 PolicyAction}。
         """
         try:
-            # 1. LeRobot 预处理（归一化、迁移到 device 等）
+            # 1. LeRobot 预处理（归一化等）
+            for key in obs:
+                if isinstance(obs[key], np.ndarray):
+                    obs[key] = torch.from_numpy(obs[key]).to(self.device, dtype=torch.float32)
             processed_obs = self.preprocessor(obs)
 
             # 2. 前向推理
@@ -91,7 +93,7 @@ class LeRobotPolicy(BasePolicy):
                 action = self.model.select_action(processed_obs)
 
             # 3. 后处理（反归一化、迁回 CPU、打包成 PolicyAction 等）
-            action: PolicyAction = self.postprocessor(action)
+            action = self.postprocessor(action).numpy()
 
             return {"actions": action}
 
