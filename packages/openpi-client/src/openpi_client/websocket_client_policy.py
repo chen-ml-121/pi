@@ -55,4 +55,15 @@ class WebsocketClientPolicy(_base_policy.BasePolicy):
 
     @override
     def reset(self) -> None:
-        pass
+        # Send reset command to server and wait for acknowledgement.
+        # The server responds with a msgpack-encoded dict, e.g. {"ok": True, "cmd": "reset"}.
+        data = self._packer.pack({"cmd": "reset"})
+        self._ws.send(data)
+        response = self._ws.recv()
+        if isinstance(response, str):
+            # server returned an error string (traceback), fail loudly
+            raise RuntimeError(f"Error from inference server during reset:\n{response}")
+        resp = msgpack_numpy.unpackb(response)
+        if not isinstance(resp, dict) or not resp.get("ok", False):
+            # If server returned a non-OK result, raise with the payload for debugging.
+            raise RuntimeError(f"Reset failed or invalid response from server: {resp}")

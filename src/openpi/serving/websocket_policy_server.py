@@ -57,6 +57,22 @@ class WebsocketPolicyServer:
                 start_time = time.monotonic()
                 obs = msgpack_numpy.unpackb(await websocket.recv())
 
+                # Support control/command messages from client (e.g. reset).
+                # If client sends a dict with {"cmd": "reset"} or {"reset": True},
+                # run policy.reset() and reply with an acknowledgement.
+                if isinstance(obs, dict) and (obs.get("cmd") == "reset" or obs.get("reset") is True):
+                    try:
+                        # Run reset in an executor to avoid blocking the asyncio event loop
+                        loop = asyncio.get_running_loop()
+                        await loop.run_in_executor(None, self._policy.reset)
+                        await websocket.send(packer.pack({"ok": True, "cmd": "reset"}))
+                    except Exception as e:
+                        # Return error payload but keep the socket open (client can retry).
+                        await websocket.send(packer.pack({"ok": False, "cmd": "reset", "error": str(e)}))
+                    # record approximate round-trip time for this frame
+                    prev_total_time = time.monotonic() - start_time
+                    continue
+
                 infer_time = time.monotonic()
                 action = self._policy.infer(obs)
                 infer_time = time.monotonic() - infer_time
