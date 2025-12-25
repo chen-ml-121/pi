@@ -10,9 +10,10 @@ from openpi.models import model as _model
 def make_flexiv_example() -> dict:
     """Creates a random input example for the flexiv policy."""
     return {
-        "observation/state": np.random.rand(8),
-        "observation/image": np.random.randint(256, size=(224, 224, 3), dtype=np.uint8),
-        "observation/wrist_image": np.random.randint(256, size=(224, 224, 3), dtype=np.uint8),
+        "observation.state": np.random.rand(16),
+        "observation.images.cam1": np.random.randint(256, size=(224, 224, 3), dtype=np.uint8),
+        "observation.images.cam2": np.random.randint(256, size=(224, 224, 3), dtype=np.uint8),
+        "observation.images.cam3": np.random.randint(256, size=(224, 224, 3), dtype=np.uint8),
         "prompt": "do something",
     }
 
@@ -49,17 +50,18 @@ class FlexivInputs(transforms.DataTransformFn):
         # and two wrist views (left and right). If your dataset does not have a particular type
         # of image, e.g. wrist images, you can comment it out here and replace it with zeros like we do for the
         # right wrist image below.
-        base_image = _parse_image(data["observation/image"])
-        wrist_image = _parse_image(data["observation/wrist_image"])
+        base_image = _parse_image(data["observation.images.cam1"])
+        wrist_image_1 = _parse_image(data["observation.images.cam2"])
+        wrist_image_2 = _parse_image(data["observation.images.cam3"])
 
         # Create inputs dict. Do not change the keys in the dict below.
         inputs = {
-            "state": data["observation/state"],
+            "state": data["observation.state"],
             "image": {
                 "base_0_rgb": base_image,
-                "left_wrist_0_rgb": wrist_image,
+                "left_wrist_0_rgb": wrist_image_1,
                 # Pad any non-existent images with zero-arrays of the appropriate shape.
-                "right_wrist_0_rgb": np.zeros_like(base_image),
+                "right_wrist_0_rgb": wrist_image_2,
             },
             "image_mask": {
                 "base_0_rgb": np.True_,
@@ -97,4 +99,4 @@ class FlexivOutputs(transforms.DataTransformFn):
         # dimension, we need to now parse out the correct number of actions in the return dict.
         # For flexiv, we only return the first 7 actions (since the rest is padding).
         # For your own dataset, replace `7` with the action dimension of your dataset.
-        return {"actions": np.asarray(data["actions"][:, :8])}
+        return {"actions": np.asarray(data["actions"][:, :16])}

@@ -462,9 +462,10 @@ class FlexivDataConfig(DataConfigFactory):
             inputs=[
                 _transforms.RepackTransform(
                     {
-                        "observation/image": "observation.images.cam2",
-                        "observation/wrist_image": "observation.images.cam1",
-                        "observation/state": "observation.state",
+                        "observation.images.cam1": "observation.images.cam1",
+                        "observation.images.cam2": "observation.images.cam2",
+                        "observation.images.cam3": "observation.images.cam3",
+                        "observation.state": "observation.state",
                         "actions": "action",
                         "prompt": "prompt",
                     }
@@ -497,7 +498,7 @@ class FlexivDataConfig(DataConfigFactory):
         # flexiv already represents actions as deltas, but we have some old Pi0 checkpoints that are trained with this
         # extra delta transform.
         if self.extra_delta_transform:
-            delta_action_mask = _transforms.make_bool_mask(7, -1)
+            delta_action_mask = _transforms.make_bool_mask(7, -1, 7, -1)
             data_transforms = data_transforms.push(
                 inputs=[_transforms.DeltaActions(delta_action_mask)],
                 outputs=[_transforms.AbsoluteActions(delta_action_mask)],
