@@ -31,6 +31,8 @@ import openpi.training.optimizer as _optimizer
 import openpi.training.weight_loaders as weight_loaders
 import openpi.transforms as _transforms
 
+from lerobot.utils.constants import HF_LEROBOT_HOME
+
 ModelType: TypeAlias = _model.ModelType
 # Work around a tyro issue with using nnx.filterlib.Filter directly.
 Filter: TypeAlias = nnx.filterlib.Filter
@@ -822,7 +824,11 @@ _CONFIGS = [
         # dataset. For your own dataset, you can change the repo_id to point to your dataset.
         # Also modify the DataConfig to use the new config you made for your dataset above.
         data=FlexivDataConfig(
-            repo_id="insert_RAM_into_motherboard_vr_0928",
+            repo_id="flexiv/take_apart_lego",
+            assets=AssetsConfig(
+                assets_dir=HF_LEROBOT_HOME,
+                asset_id="flexiv/take_apart_lego/meta",
+            ),
             base_config=DataConfig(
                 # This flag determines whether we load the prompt (i.e. the task instruction) from the
                 # ``task`` field in the LeRobot dataset. If set to True, the prompt will show up in
@@ -831,14 +837,18 @@ _CONFIGS = [
             ),
             extra_delta_transform=True,
         ),
-        checkpoint_base_dir="/mnt/shared-storage-user/internvla/Users/lhr/ckpt",
+        checkpoint_base_dir="/data0/zhihuan/ckpt/openpi",
         # Here you define which pre-trained checkpoint you want to load to initialize the model.
         # This should match the model config you chose above -- i.e. in this case we use the pi0 base model.
-        weight_loader=weight_loaders.CheckpointWeightLoader("/mnt/shared-storage-user/internvla/Users/lhr/model/openpi-assets/checkpoints/pi0_base/params/params/"),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi0_base/params"),
+        freeze_filter=pi0_config.Pi0Config(
+            paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"
+        ).get_freeze_filter(),       
         # Below you can define other hyperparameters like the learning rate, number of training steps, etc.
         # Check the base TrainConfig class for a full list of available hyperparameters.
-        num_train_steps=30_000,
-        num_workers=64
+        num_train_steps=10,
+        batch_size=2,
+        num_workers=2
     ),
     TrainConfig(
         # Change the name to reflect your model and dataset.

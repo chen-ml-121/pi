@@ -317,9 +317,11 @@ class PromptFromLeRobotTask(DataTransformFn):
         if "task_index" not in data:
             raise ValueError('Cannot extract prompt without "task_index"')
 
-        task_index = int(data["task_index"])
-        if (prompt := self.tasks.get(task_index)) is None:
-            raise ValueError(f"{task_index=} not found in task mapping: {self.tasks}")
+        # task_index = int(data["task_index"])
+        # if (prompt := self.tasks.get(task_index)) is None:
+        #     raise ValueError(f"{task_index=} not found in task mapping: {self.tasks}")
+        if (prompt := data["task"]) is None:
+            raise ValueError(f"task not found")
 
         return {**data, "prompt": prompt}
 
@@ -408,8 +410,9 @@ def apply_tree(
     selector = flatten_dict(selector)
 
     def transform(k: str, v: T) -> T:
-        if k in selector:
-            return fn(v, selector[k])
+        match_key = next((sk for sk in selector if sk in k or k in sk), None)
+        if match_key:
+            return fn(v, selector[match_key])
         return v
 
     if strict:

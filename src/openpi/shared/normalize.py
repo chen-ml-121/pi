@@ -118,6 +118,7 @@ class RunningStats:
 
 
 class _NormStatsDict(pydantic.BaseModel):
+    model_config = pydantic.ConfigDict(arbitrary_types_allowed=True, extra='ignore')
     norm_stats: dict[str, NormStats]
 
 
@@ -128,7 +129,10 @@ def serialize_json(norm_stats: dict[str, NormStats]) -> str:
 
 def deserialize_json(data: str) -> dict[str, NormStats]:
     """Deserialize the running statistics from a JSON string."""
-    return _NormStatsDict(**json.loads(data)).norm_stats
+    loaded_data = json.loads(data)
+    if "norm_stats" not in loaded_data:
+        loaded_data = {"norm_stats": loaded_data}
+    return _NormStatsDict(**loaded_data).norm_stats
 
 
 def save(directory: pathlib.Path | str, norm_stats: dict[str, NormStats]) -> None:
@@ -140,7 +144,7 @@ def save(directory: pathlib.Path | str, norm_stats: dict[str, NormStats]) -> Non
 
 def load(directory: pathlib.Path | str) -> dict[str, NormStats]:
     """Load the normalization stats from a directory."""
-    path = pathlib.Path(directory) / "norm_stats.json"
+    path = pathlib.Path(directory) / "norm_stats.json" if (pathlib.Path(directory) / "norm_stats.json").exists() else pathlib.Path(directory) / "stats.json"
     if not path.exists():
         raise FileNotFoundError(f"Norm stats file not found at: {path}")
     return deserialize_json(path.read_text())
