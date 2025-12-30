@@ -814,41 +814,45 @@ _CONFIGS = [
     # For your own dataset, you can copy this class and modify the dataset name, and data transforms based on
     # the comments below.
     TrainConfig(
-        # Change the name to reflect your model and dataset.
         name="pi0_flexiv",
-        # Here you define the model config -- In this example we use pi0 as the model
-        # architecture and perform *full* finetuning. in the examples below we show how to modify
-        # this to perform *low-memory* (LORA) finetuning and use pi0-FAST as an alternative architecture.
         model=pi0_config.Pi0Config(),
-        # Here you define the dataset you are training on. In this example we use the flexiv
-        # dataset. For your own dataset, you can change the repo_id to point to your dataset.
-        # Also modify the DataConfig to use the new config you made for your dataset above.
         data=FlexivDataConfig(
-            repo_id="flexiv/take_apart_lego",
+            repo_id="flexiv/lift_the_box",
             assets=AssetsConfig(
                 assets_dir=HF_LEROBOT_HOME,
-                asset_id="flexiv/take_apart_lego/meta",
+                asset_id="flexiv/lift_the_box/meta",
             ),
-            base_config=DataConfig(
-                # This flag determines whether we load the prompt (i.e. the task instruction) from the
-                # ``task`` field in the LeRobot dataset. If set to True, the prompt will show up in
-                # a field called ``prompt`` in the input dict. The recommended setting is True.
-                prompt_from_task=True,
-            ),
+            base_config=DataConfig(prompt_from_task=True),
             extra_delta_transform=True,
         ),
-        checkpoint_base_dir="/data0/zhihuan/ckpt/openpi",
-        # Here you define which pre-trained checkpoint you want to load to initialize the model.
-        # This should match the model config you chose above -- i.e. in this case we use the pi0 base model.
+        checkpoint_base_dir="/robby/share/robbyvla/zhihuan/ckpt/openpi",
         weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi0_base/params"),
-        freeze_filter=pi0_config.Pi0Config(
-            paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"
-        ).get_freeze_filter(),       
-        # Below you can define other hyperparameters like the learning rate, number of training steps, etc.
-        # Check the base TrainConfig class for a full list of available hyperparameters.
-        num_train_steps=10,
-        batch_size=2,
-        num_workers=2
+        log_interval=1,
+        save_interval=100,
+        keep_period=500,
+        num_train_steps=1500,
+        batch_size=256,
+        num_workers=16
+    ),
+    TrainConfig(
+        name="pi05_flexiv",
+        model=pi0_config.Pi0Config(pi05=True),
+        data=FlexivDataConfig(
+            repo_id="flexiv/lift_the_box",
+            base_config=DataConfig(prompt_from_task=True),
+            assets=AssetsConfig(
+                assets_dir=HF_LEROBOT_HOME,
+                asset_id="flexiv/lift_the_box/meta",
+            ),
+        ),
+        checkpoint_base_dir="/robby/share/robbyvla/zhihuan/ckpt/openpi",
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        log_interval=1,
+        save_interval=100,
+        keep_period=500,
+        num_train_steps=1500,
+        batch_size=256,
+        num_workers=16
     ),
     TrainConfig(
         # Change the name to reflect your model and dataset.
@@ -970,36 +974,6 @@ _CONFIGS = [
         ).get_freeze_filter(),
         # Turn off EMA for LoRA finetuning.
         ema_decay=None,
-    ),
-    TrainConfig(
-        name="pi05_flexiv",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=10, discrete_state_input=False),
-        data=FlexivDataConfig(
-            repo_id="flexiv/take_apart_lego",
-            base_config=DataConfig(prompt_from_task=True),
-            extra_delta_transform=False,
-            assets=AssetsConfig(
-                assets_dir=HF_LEROBOT_HOME,
-                asset_id="flexiv/take_apart_lego/meta",
-            ),
-        ),
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        freeze_filter=pi0_config.Pi0Config(
-            paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"
-        ).get_freeze_filter(),
-        checkpoint_base_dir="/data0/zhihuan/ckpt/openpi",
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=10,
-        num_workers=2,
-        batch_size=2
     ),
     TrainConfig(
         name="pi05_libero",
