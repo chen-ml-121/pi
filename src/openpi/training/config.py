@@ -845,6 +845,12 @@ _CONFIGS = [
                 asset_id="flexiv/lift_the_box/meta",
             ),
         ),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=100,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
         checkpoint_base_dir="/robby/share/robbyvla/zhihuan/ckpt/openpi",
         weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
         log_interval=1,
