@@ -51,8 +51,8 @@ class FlexivInputs(transforms.DataTransformFn):
         # of image, e.g. wrist images, you can comment it out here and replace it with zeros like we do for the
         # right wrist image below.
         base_image = _parse_image(data["observation.images.cam1"])
-        wrist_image_1 = _parse_image(data["observation.images.cam2"])
-        wrist_image_2 = _parse_image(data["observation.images.cam3"])
+        wrist_image_1 = np.flip(_parse_image(data["observation.images.cam2"]), axis=(0, 1))
+        wrist_image_2 = np.flip(_parse_image(data["observation.images.cam3"]), axis=(0, 1))
 
         # Create inputs dict. Do not change the keys in the dict below.
         inputs = {

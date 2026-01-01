@@ -415,10 +415,10 @@ def apply_tree(
             return fn(v, selector[match_key])
         return v
 
-    if strict:
-        for k in selector:
-            if k not in tree:
-                raise ValueError(f"Selector key {k} not found in tree")
+    # if strict:
+    #     for k in selector:
+    #         if k not in tree:
+    #             raise ValueError(f"Selector key {k} not found in tree")
 
     return unflatten_dict({k: transform(k, v) for k, v in tree.items()})
 

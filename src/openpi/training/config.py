@@ -465,8 +465,8 @@ class FlexivDataConfig(DataConfigFactory):
                 _transforms.RepackTransform(
                     {
                         "observation.images.cam1": "observation.images.cam1",
-                        "observation.images.cam2": "observation.images.cam2",
-                        "observation.images.cam3": "observation.images.cam3",
+                        "observation.images.cam2": "observation.images.cam3",
+                        "observation.images.cam3": "observation.images.cam2",
                         "observation.state": "observation.state",
                         "actions": "action",
                         "prompt": "prompt",
@@ -829,8 +829,8 @@ _CONFIGS = [
         weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi0_base/params"),
         log_interval=1,
         save_interval=100,
-        keep_period=500,
-        num_train_steps=1500,
+        keep_period=1000,
+        num_train_steps=2000,
         batch_size=256,
         num_workers=16
     ),
@@ -849,8 +849,8 @@ _CONFIGS = [
         weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
         log_interval=1,
         save_interval=100,
-        keep_period=500,
-        num_train_steps=1500,
+        keep_period=1000,
+        num_train_steps=2000,
         batch_size=256,
         num_workers=16
     ),
