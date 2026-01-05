@@ -10,11 +10,22 @@ import jax.numpy as jnp
 import lerobot.datasets.lerobot_dataset as lerobot_dataset
 import numpy as np
 import torch
+from torch.utils.data import dataloader
+from multiprocessing.reduction import ForkingPickler
 
 import openpi.models.model as _model
 import openpi.training.config as _config
 from openpi.training.droid_rlds_dataset import DroidRldsDataset
 import openpi.transforms as _transforms
+
+def default_collate_override(batch):
+  dataloader._use_shared_memory = False
+  return dataloader.default_collate(batch)
+
+setattr(dataloader, 'default_collate', default_collate_override)
+
+for cls in torch._storage_classes:
+    ForkingPickler._extra_reducers.pop(cls, None)
 
 T_co = TypeVar("T_co", covariant=True)
 
@@ -320,7 +331,15 @@ def create_torch_data_loader(
             local_batch_size = batch_size
     else:
         local_batch_size = batch_size // jax.process_count()
-
+        if jax.process_count() > 1:
+            sampler = JaxProcessDistributedSampler(
+                dataset_size=len(dataset),
+                num_replicas=jax.process_count(),
+                rank=jax.process_index(),
+                shuffle=shuffle,
+                seed=seed,
+            )
+         
     logging.info(f"local_batch_size: {local_batch_size}")
     data_loader = TorchDataLoader(
         dataset,
@@ -378,6 +397,43 @@ def create_rlds_data_loader(
     return DataLoaderImpl(data_config, data_loader)
 
 
+class JaxProcessDistributedSampler(torch.utils.data.Sampler[int]):
+    """Simple sampler to split dataset indices across JAX processes.
+
+    Each process sees a disjoint slice of indices using striding by num_replicas.
+    Shuffling (if enabled) is deterministic via the provided seed.
+    """
+
+    def __init__(
+        self,
+        dataset_size: int,
+        *,
+        num_replicas: int,
+        rank: int,
+        shuffle: bool,
+        seed: int,
+    ) -> None:
+        self._dataset_size = max(0, dataset_size)
+        self._num_replicas = max(1, num_replicas)
+        self._rank = max(0, rank)
+        self._shuffle = shuffle
+        self._seed = seed
+
+    def __iter__(self):
+        indices = list(range(self._dataset_size))
+        if self._shuffle and self._dataset_size > 0:
+            g = torch.Generator()
+            g.manual_seed(self._seed)
+            indices = torch.randperm(self._dataset_size, generator=g).tolist()
+        # Strided split across processes; drop remainder for balance
+        indices = indices[self._rank :: self._num_replicas]
+        return iter(indices)
+
+    def __len__(self) -> int:
+        # Match strided selection length
+        return (self._dataset_size + self._num_replicas - 1) // self._num_replicas
+
+
 class TorchDataLoader:
     """Torch data loader implementation."""
 
@@ -409,9 +465,6 @@ class TorchDataLoader:
                 execute in the main process.
             seed: The seed to use for shuffling the data.
         """
-        if jax.process_count() > 1:
-            raise NotImplementedError("Data loading with multiple processes is not supported.")
-
         if len(dataset) < local_batch_size:
             raise ValueError(f"Local batch size ({local_batch_size}) is larger than the dataset size ({len(dataset)}).")
 
