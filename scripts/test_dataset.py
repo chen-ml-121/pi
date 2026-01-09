@@ -3,12 +3,12 @@ from tqdm.auto import tqdm
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
 def main():
-    repo_id = "flexiv/merged_0102"
+    repo_id = "merged_data_0107"
     dataset = LeRobotDataset(repo_id)
 
     dataloader = torch.utils.data.DataLoader(
         dataset,
-        num_workers=0,
+        num_workers=16,
         batch_size=512,
         shuffle=True,
         drop_last=False,

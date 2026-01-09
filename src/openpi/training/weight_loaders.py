@@ -10,7 +10,7 @@ import openpi.models.model as _model
 import openpi.shared.array_typing as at
 import openpi.shared.download as download
 
-from pathlib import Path
+# from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
@@ -49,12 +49,17 @@ class CheckpointWeightLoader(WeightLoader):
     params_path: str
 
     def load(self, params: at.Params) -> at.Params:
-        path = Path(self.params_path)
-        with path.open("rb") as f:
-            flat_params = dict(np.load(f, allow_pickle=False))
-        loaded_params = {"PaliGemma": flax.traverse_util.unflatten_dict(flat_params, sep="/")["params"]}
-        # Add all missing weights.
-        return _merge_params(loaded_params, params, missing_regex=".*")
+        # path = Path(self.params_path)
+        # with path.open("rb") as f:
+        #     flat_params = dict(np.load(f, allow_pickle=False))
+        # loaded_params = {"PaliGemma": flax.traverse_util.unflatten_dict(flat_params, sep="/")["params"]}
+        # # Add all missing weights.
+        # return _merge_params(loaded_params, params, missing_regex=".*")
+
+        # We are loading np.ndarray and relying on the training code to properly convert and shard the params.
+        loaded_params = _model.restore_params(download.maybe_download(self.params_path), restore_type=np.ndarray)
+        # Add all missing LoRA weights.
+        return _merge_params(loaded_params, params, missing_regex=".*lora.*")
 
 
 @dataclasses.dataclass(frozen=True)

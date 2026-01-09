@@ -864,11 +864,11 @@ _CONFIGS = [
         name="pi05_flexiv_multitask",
         model=pi0_config.Pi0Config(pi05=True),
         data=FlexivDataConfig(
-            repo_id="flexiv/merged_0102",
+            repo_id="merged_data_0107_v3.0",
             base_config=DataConfig(prompt_from_task=True),
             assets=AssetsConfig(
                 assets_dir=HF_LEROBOT_HOME,
-                asset_id="flexiv/merged_0102/meta",
+                asset_id="merged_data_0107_v3.0/meta",
             ),
         ),
         lr_schedule=_optimizer.CosineDecaySchedule(
@@ -878,8 +878,8 @@ _CONFIGS = [
             decay_lr=5e-5,
         ),
         checkpoint_base_dir="/robby/share/robbyvla/zhihuan/ckpt/openpi",
-        # weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        weight_loader=weight_loaders.CheckpointWeightLoader("/robby/share/robbyvla/zhihuan/model/openpi/paligemma/pt_224.npz"),
+        weight_loader=weight_loaders.CheckpointWeightLoader("/robby/share/robbyvla/zhihuan/cache/openpi/openpi-assets/checkpoints/pi05_base/params"),
+        # weight_loader=weight_loaders.CheckpointWeightLoader("/robby/share/robbyvla/zhihuan/model/openpi/paligemma/pt_224.npz"),
         log_interval=1,
         save_interval=1000,
         keep_period=5000,
