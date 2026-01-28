@@ -465,8 +465,8 @@ class FlexivDataConfig(DataConfigFactory):
                 _transforms.RepackTransform(
                     {
                         "observation.images.cam1": "observation.images.cam1",
-                        "observation.images.cam2": "observation.images.cam3",
-                        "observation.images.cam3": "observation.images.cam2",
+                        "observation.images.cam2": "observation.images.cam2",
+                        "observation.images.cam3": "observation.images.cam3",
                         "observation.state": "observation.state",
                         "actions": "action",
                         "prompt": "prompt",
@@ -838,12 +838,12 @@ _CONFIGS = [
         name="pi05_flexiv",
         model=pi0_config.Pi0Config(pi05=True),
         data=FlexivDataConfig(
-            repo_id="flexiv/lift_the_box",
+            repo_id="flexiv/merged_0102/meta",
             base_config=DataConfig(prompt_from_task=True),
-            assets=AssetsConfig(
-                assets_dir=HF_LEROBOT_HOME,
-                asset_id="flexiv/lift_the_box/meta",
-            ),
+            # assets=AssetsConfig(
+            #     assets_dir=HF_LEROBOT_HOME,
+            #     asset_id="flexiv/lift_the_box/meta",
+            # ),
         ),
         lr_schedule=_optimizer.CosineDecaySchedule(
             warmup_steps=100,
