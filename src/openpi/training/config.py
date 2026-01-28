@@ -465,8 +465,8 @@ class FlexivDataConfig(DataConfigFactory):
                 _transforms.RepackTransform(
                     {
                         "observation.images.cam1": "observation.images.cam1",
-                        "observation.images.cam2": "observation.images.cam3",
-                        "observation.images.cam3": "observation.images.cam2",
+                        "observation.images.cam2": "observation.images.cam2",
+                        "observation.images.cam3": "observation.images.cam3",
                         "observation.state": "observation.state",
                         "actions": "action",
                         "prompt": "prompt",
