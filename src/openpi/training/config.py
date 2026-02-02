@@ -31,7 +31,7 @@ import openpi.training.optimizer as _optimizer
 import openpi.training.weight_loaders as weight_loaders
 import openpi.transforms as _transforms
 
-from lerobot.utils.constants import HF_LEROBOT_HOME
+from lerobot.constants import HF_LEROBOT_HOME
 
 ModelType: TypeAlias = _model.ModelType
 # Work around a tyro issue with using nnx.filterlib.Filter directly.
