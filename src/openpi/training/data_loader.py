@@ -188,7 +188,7 @@ def create_torch_dataset(
 
     valid_episodes = get_valid_episodes(
         dataset_meta,
-        excluded_jsonl=HF_LEROBOT_HOME / "meta" / "quality_check.jsonl"
+        excluded_jsonl=HF_LEROBOT_HOME / repo_id / "meta" / "quality_check.jsonl"
     )
 
     dataset = lerobot_dataset.LeRobotDataset(
