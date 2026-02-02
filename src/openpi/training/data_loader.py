@@ -148,12 +148,62 @@ def create_torch_dataset(
     if repo_id == "fake":
         return FakeDataset(model_config, num_samples=1024)
 
-    dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id)
+    # dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id)
+    # dataset = lerobot_dataset.LeRobotDataset(
+    #     data_config.repo_id,
+    #     delta_timestamps={
+    #         key: [t / dataset_meta.fps for t in range(action_horizon)] for key in data_config.action_sequence_keys
+    #     },
+    # )
+    
+    import json
+    from pathlib import Path
+
+
+    def load_excluded_episodes_from_jsonl(jsonl_path: str | Path) -> set[int]:
+        """从 JSONL 文件加载要排除的 episode indices"""
+        excluded = set()
+        with open(jsonl_path, "r") as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    item = json.loads(line)
+                    excluded.add(item["episode_index"])
+        return excluded
+
+
+    def get_valid_episodes(
+        dataset_meta: lerobot_dataset.LeRobotDatasetMetadata,
+        excluded_jsonl: str | Path | None = None,
+    ) -> list[int]:
+        """获取有效的 episode 列表"""
+        all_episodes = set(range(dataset_meta.total_episodes))
+        
+        excluded = set()
+        if excluded_jsonl:
+            excluded = load_excluded_episodes_from_jsonl(excluded_jsonl)
+        
+        valid_episodes = sorted(all_episodes - excluded)
+        print(f"总 episodes: {dataset_meta.total_episodes}, 排除: {len(excluded)}, 有效: {len(valid_episodes)}")
+        
+        return valid_episodes
+
+
+    # 使用
+    dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(data_config.repo_id)
+
+    valid_episodes = get_valid_episodes(
+        dataset_meta,
+        excluded_jsonl="quality_check.jsonl",  # 你的文件路径
+    )
+
     dataset = lerobot_dataset.LeRobotDataset(
         data_config.repo_id,
         delta_timestamps={
-            key: [t / dataset_meta.fps for t in range(action_horizon)] for key in data_config.action_sequence_keys
+            key: [t / dataset_meta.fps for t in range(action_horizon)] 
+            for key in data_config.action_sequence_keys
         },
+        episodes=valid_episodes,
     )
 
     if data_config.prompt_from_task:
