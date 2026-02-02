@@ -3,7 +3,7 @@ import logging
 import multiprocessing
 import os
 import typing
-from typing import Literal, Protocol, SupportsIndex, TypeVar
+from typing import Literal, Protocol, SupportsIndex, TypeVar, List, Optional
 
 import jax
 import jax.numpy as jnp
@@ -148,7 +148,6 @@ def create_torch_dataset(
     import json
     from pathlib import Path
 
-
     def load_excluded_episodes_from_jsonl(jsonl_path: str | Path) -> set[int]:
         """从 JSONL 文件加载要排除的 episode indices"""
         excluded = set()
@@ -160,18 +159,13 @@ def create_torch_dataset(
                     excluded.add(item["episode_index"])
         return excluded
 
-
     def get_valid_episodes(
         dataset_meta: lerobot_dataset.LeRobotDatasetMetadata,
         excluded_jsonl: str | Path | None = None,
     ) -> list[int]:
         """获取有效的 episode 列表"""
         all_episodes = set(range(dataset_meta.total_episodes))
-        
-        excluded = set()
-        if excluded_jsonl:
-            excluded = load_excluded_episodes_from_jsonl(excluded_jsonl)
-        
+        excluded = load_excluded_episodes_from_jsonl(excluded_jsonl) if excluded_jsonl else set()
         valid_episodes = sorted(all_episodes - excluded)
         print(f"总 episodes: {dataset_meta.total_episodes}, 排除: {len(excluded)}, 有效: {len(valid_episodes)}")
         
@@ -189,7 +183,7 @@ def create_torch_dataset(
     dataset = lerobot_dataset.LeRobotDataset(
         data_config.repo_id,
         delta_timestamps={
-            key: [t / dataset_meta.fps for t in range(action_horizon)] 
+            key: [t / dataset_meta.fps for t in range(action_horizon)]
             for key in data_config.action_sequence_keys
         },
         episodes=valid_episodes,
@@ -560,7 +554,6 @@ class RLDSDataLoader:
             )
 
         self._sharding = sharding
-        self._num_batches = num_batches
 
     def __iter__(self):
         num_items = 0
