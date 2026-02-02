@@ -3,7 +3,7 @@ import logging
 import multiprocessing
 import os
 import typing
-from typing import Literal, Protocol, SupportsIndex, TypeVar, List, Optional
+from typing import Literal, Protocol, SupportsIndex, TypeVar
 
 import jax
 import jax.numpy as jnp
@@ -147,6 +147,7 @@ def create_torch_dataset(
     
     import json
     from pathlib import Path
+    from lerobot.constants import HF_LEROBOT_HOME
 
     def load_excluded_episodes_from_jsonl(jsonl_path: str | Path) -> set[int]:
         """从 JSONL 文件加载要排除的 episode indices"""
@@ -171,13 +172,12 @@ def create_torch_dataset(
         
         return valid_episodes
 
-
     # 使用
     dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(data_config.repo_id)
 
     valid_episodes = get_valid_episodes(
         dataset_meta,
-        excluded_jsonl="quality_check.jsonl",  # 你的文件路径
+        excluded_jsonl=HF_LEROBOT_HOME / "meta" / "quality_check.jsonl"
     )
 
     dataset = lerobot_dataset.LeRobotDataset(
