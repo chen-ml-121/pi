@@ -10,10 +10,6 @@ from typing import Any, Literal, Protocol, TypeAlias
 
 import etils.epath as epath
 import flax.nnx as nnx
-from lerobot.common.datasets.lerobot_dataset import LEROBOT_HOME
-from lerobot.common.datasets.utils import load_info
-from lerobot.common.datasets.utils import load_tasks
-import numpy as np
 from typing_extensions import override
 import tyro
 
