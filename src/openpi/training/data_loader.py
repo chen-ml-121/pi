@@ -101,17 +101,9 @@ class IterableTransformedDataset(IterableDataset[T_co]):
     def __iter__(self):
         for sample in self._dataset:
             if self._is_batched:
-                # Transforms are designed to be applied to individual samples. So we need to split the batch into
-                # individual samples and apply the transform to each sample individually.
                 batch_size = next(v.shape[0] for v in sample.values())
-
-                # Split batch into individual samples using tree_map
-                individual_samples = [jax.tree.map(lambda x: x[i], sample) for i in range(batch_size)]  # noqa: B023
-
-                # Transform each sample
+                individual_samples = [jax.tree.map(lambda x: x[i], sample) for i in range(batch_size)]
                 transformed = [self._transform(s) for s in individual_samples]
-
-                # Recombine batch with tree_map
                 yield jax.tree.map(lambda *x: np.stack(x, axis=0), *transformed)
             else:
                 yield self._transform(sample)
@@ -131,7 +123,6 @@ class FakeDataset(Dataset):
         def make_from_spec(spec: jax.ShapeDtypeStruct):
             nonlocal rng
             rng, data_rng = jax.random.split(rng)
-            # Remove the batch dimension.
             shape = spec.shape[1:]
             if spec.dtype == jnp.float32:
                 return jax.random.uniform(data_rng, shape=shape, minval=-1.0, maxval=1.0)
@@ -197,17 +188,8 @@ def create_torch_dataset(
     if repo_id == "fake":
         return FakeDataset(model_config, num_samples=1024)
 
-    # Determine dataset class based on repo_id type
-    is_multi_dataset = isinstance(repo_id, list)
-    if is_multi_dataset:
-        dataset_class = lerobot_dataset.MultiLeRobotDataset
-        primary_repo_id = repo_id[0]
-    else:
-        dataset_class = lerobot_dataset.LeRobotDataset
-        primary_repo_id = repo_id
-
-    # Get metadata (assume all repos have the same fps for multi-dataset)
-    dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(primary_repo_id)
+    # Get metadata
+    dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id)
 
     # Build delta_timestamps
     delta_timestamps = {
@@ -226,11 +208,9 @@ def create_torch_dataset(
         if effort_type in (EffortType.EXPERT_FUT, EffortType.EXPERT_HIS_C_FUT, EffortType.EXPERT_HIS_C_L_FUT):
             delta_timestamps["observation.effort"] += [(t + 1) / dataset_meta.fps for t in range(action_horizon)]
 
-    # Check for quality check file to exclude episodes (single dataset only)
-    valid_episodes = None
-    if not is_multi_dataset:
-        quality_check_path = HF_LEROBOT_HOME / repo_id / "meta" / "quality_check.jsonl"
-        valid_episodes = get_valid_episodes(dataset_meta, excluded_jsonl=quality_check_path)
+    # Check for quality check file to exclude episodes
+    quality_check_path = HF_LEROBOT_HOME / repo_id / "meta" / "quality_check.jsonl"
+    valid_episodes = get_valid_episodes(dataset_meta, excluded_jsonl=quality_check_path)
 
     # Create dataset
     dataset_kwargs = {
@@ -239,20 +219,11 @@ def create_torch_dataset(
     if valid_episodes is not None:
         dataset_kwargs["episodes"] = valid_episodes
 
-    dataset = dataset_class(repo_id, **dataset_kwargs)
+    dataset = lerobot_dataset.LeRobotDataset(repo_id, **dataset_kwargs)
 
     # Apply prompt transform if configured
     if data_config.prompt_from_task:
-        if is_multi_dataset:
-            # For multi-dataset, apply transform to each sub-dataset
-            for idx, single_repo_id in enumerate(repo_id):
-                single_meta = lerobot_dataset.LeRobotDatasetMetadata(single_repo_id)
-                dataset._datasets[idx] = TransformedDataset(
-                    dataset._datasets[idx], 
-                    [_transforms.PromptFromLeRobotTask(single_meta.tasks)]
-                )
-        else:
-            dataset = TransformedDataset(dataset, [_transforms.PromptFromLeRobotTask(dataset_meta.tasks)])
+        dataset = TransformedDataset(dataset, [_transforms.PromptFromLeRobotTask(dataset_meta.tasks)])
 
     return dataset
 
@@ -264,7 +235,6 @@ def create_rlds_dataset(
     *,
     shuffle: bool = False,
 ) -> Dataset:
-    # At the moment, we only support DROID for RLDS datasets.
     return DroidRldsDataset(
         data_dir=data_config.rlds_data_dir,
         batch_size=batch_size,
@@ -336,16 +306,7 @@ def create_data_loader(
     skip_norm_stats: bool = False,
     framework: Literal["jax", "pytorch"] = "jax",
 ) -> DataLoader[tuple[_model.Observation, _model.Actions]]:
-    """Create a data loader for training.
-
-    Args:
-        config: The training configuration.
-        sharding: The sharding to use for the data loader (JAX only).
-        shuffle: Whether to shuffle the data.
-        num_batches: Determines the number of batches to return.
-        skip_norm_stats: Whether to skip data normalization.
-        framework: The framework to use ("jax" or "pytorch").
-    """
+    """Create a data loader for training."""
     data_config = config.data.create(config.assets_dirs, config.model)
     logging.info(f"data_config: {data_config}")
 
@@ -389,31 +350,10 @@ def create_torch_data_loader(
     seed: int = 0,
     framework: str = "jax",
 ) -> DataLoader[tuple[_model.Observation, _model.Actions]]:
-    """Create a data loader for training.
-
-    Args:
-        data_config: The data configuration.
-        model_config: The model configuration.
-        action_horizon: The action horizon.
-        batch_size: The batch size.
-        sharding: The sharding to use for the data loader. If None, the data loader will
-            use a single device sharding.
-        skip_norm_stats: Whether to skip data normalization.
-        shuffle: Whether to shuffle the data.
-        num_batches: Determines the number of batches to return. If the number exceeds the
-            number of batches in the dataset, the data loader will loop over the dataset.
-            If not provided, will iterate over the dataset indefinitely.
-        num_workers: The number of worker processes to use. If zero, the data loader will
-            execute in the main process.
-        seed: The seed to use for shuffling the data.
-        framework: The framework to use ("jax" or "pytorch").
-    """
+    """Create a data loader for training."""
     dataset = create_torch_dataset(data_config, action_horizon, model_config)
     dataset = transform_dataset(dataset, data_config, skip_norm_stats=skip_norm_stats)
 
-    # Use TorchDataLoader for both frameworks
-    # For PyTorch DDP, create DistributedSampler and divide batch size by world size
-    # For JAX, divide by process count
     sampler = None
     if framework == "pytorch":
         if torch.distributed.is_initialized():
@@ -443,7 +383,7 @@ def create_torch_data_loader(
         dataset,
         local_batch_size=local_batch_size,
         sharding=None if framework == "pytorch" else sharding,
-        shuffle=(sampler is None and shuffle),  # Don't shuffle if using sampler
+        shuffle=(sampler is None and shuffle),
         sampler=sampler,
         num_batches=num_batches,
         num_workers=num_workers,
@@ -465,23 +405,7 @@ def create_rlds_data_loader(
     num_batches: int | None = None,
     framework: str = "jax",
 ) -> DataLoader[tuple[_model.Observation, _model.Actions]]:
-    """Create an RLDS data loader for training.
-
-    Note: This data loader requires some extra dependencies -- see examples/droid/README_train.md
-
-    Args:
-        data_config: The data configuration.
-        action_horizon: The action horizon.
-        batch_size: The batch size.
-        sharding: The sharding to use for the data loader. If None, the data loader will
-            use a single device sharding.
-        skip_norm_stats: Whether to skip data normalization.
-        shuffle: Whether to shuffle the data.
-        num_batches: Determines the number of batches to return. If the number exceeds the
-            number of batches in the dataset, the data loader will loop over the dataset.
-            If not provided, will iterate over the dataset indefinitely.
-        framework: The framework to use.
-    """
+    """Create an RLDS data loader for training."""
     if framework == "pytorch":
         raise NotImplementedError("PyTorch RLDS data loader is not supported yet")
     dataset = create_rlds_dataset(data_config, action_horizon, batch_size, shuffle=shuffle)
@@ -497,11 +421,7 @@ def create_rlds_data_loader(
 
 
 class JaxProcessDistributedSampler(torch.utils.data.Sampler[int]):
-    """Simple sampler to split dataset indices across JAX processes.
-
-    Each process sees a disjoint slice of indices using striding by num_replicas.
-    Shuffling (if enabled) is deterministic via the provided seed.
-    """
+    """Simple sampler to split dataset indices across JAX processes."""
 
     def __init__(
         self,
@@ -524,12 +444,10 @@ class JaxProcessDistributedSampler(torch.utils.data.Sampler[int]):
             g = torch.Generator()
             g.manual_seed(self._seed)
             indices = torch.randperm(self._dataset_size, generator=g).tolist()
-        # Strided split across processes; drop remainder for balance
         indices = indices[self._rank :: self._num_replicas]
         return iter(indices)
 
     def __len__(self) -> int:
-        # Match strided selection length
         return (self._dataset_size + self._num_replicas - 1) // self._num_replicas
 
 
@@ -549,30 +467,11 @@ class TorchDataLoader:
         seed: int = 0,
         framework: str = "jax",
     ):
-        """Create a PyTorch data loader.
-
-        Args:
-            dataset: The dataset to load.
-            local_batch_size: The local batch size for each process.
-            sharding: The sharding to use for the data loader.
-            shuffle: Whether to shuffle the data.
-            sampler: Optional sampler for distributed training.
-            num_batches: If provided, determines the number of returned batches. If the
-                number is larger than the number of batches in the dataset, the data loader
-                will loop over the dataset. If not provided, will iterate over the dataset
-                indefinitely.
-            num_workers: The number of worker processes to use. If zero, the data loader will
-                execute in the main process.
-            seed: The seed to use for shuffling the data.
-            framework: The framework to use ("jax" or "pytorch").
-        """
         if len(dataset) < local_batch_size:
             raise ValueError(f"Local batch size ({local_batch_size}) is larger than the dataset size ({len(dataset)}).")
 
-        # Store sharding - None for PyTorch, JAX sharding for JAX
         self._sharding = sharding
         if sharding is None and framework == "jax":
-            # Use data parallel sharding by default for JAX only.
             self._sharding = jax.sharding.NamedSharding(
                 jax.sharding.Mesh(jax.devices(), ("B",)),
                 jax.sharding.PartitionSpec("B"),
@@ -588,7 +487,7 @@ class TorchDataLoader:
         self._data_loader = torch.utils.data.DataLoader(
             typing.cast(torch.utils.data.Dataset, dataset),
             batch_size=local_batch_size,
-            shuffle=(sampler is None and shuffle),  # Don't shuffle if using sampler
+            shuffle=(sampler is None and shuffle),
             sampler=sampler,
             num_workers=num_workers,
             multiprocessing_context=mp_context,
@@ -613,9 +512,8 @@ class TorchDataLoader:
                 try:
                     batch = next(data_iter)
                 except StopIteration:
-                    break  # We've exhausted the dataset. Create a new iterator and start over.
+                    break
                 num_items += 1
-                # For JAX, convert to sharded arrays; for PyTorch, return torch tensors
                 if self._sharding is not None:
                     yield jax.tree.map(lambda x: jax.make_array_from_process_local_data(self._sharding, x), batch)
                 else:
@@ -624,24 +522,17 @@ class TorchDataLoader:
 
 def _collate_fn(items):
     """Collate the batch elements into batched numpy arrays."""
-    # Make sure to convert to numpy arrays before stacking since some of the incoming elements
-    # may be JAX arrays.
     return jax.tree.map(lambda *xs: np.stack([np.asarray(x) for x in xs], axis=0), *items)
 
 
 def _worker_init_fn(worker_id: int) -> None:
     """Tell JAX inside the worker process not to preallocate the GPU memory."""
-    # NOTE: This is called after jax is imported inside the worker process. This
-    # means that this approach will not work for selecting the backend.
     os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
     os.environ["XLA_PYTHON_CLIENT_ALLOCATOR"] = "platform"
 
 
 class RLDSDataLoader:
-    """Shallow wrapper around the DROID data loader to make it compatible with openpi.
-
-    All batching already happens in the DROID dataset, so we don't need to do anything here.
-    """
+    """Shallow wrapper around the DROID data loader."""
 
     def __init__(
         self,
@@ -657,7 +548,6 @@ class RLDSDataLoader:
             raise NotImplementedError("Data loading with multiple processes is not supported.")
 
         if sharding is None:
-            # Use data parallel sharding by default.
             sharding = jax.sharding.NamedSharding(
                 jax.sharding.Mesh(jax.devices(), ("B",)),
                 jax.sharding.PartitionSpec("B"),
@@ -676,7 +566,7 @@ class RLDSDataLoader:
                 try:
                     batch = next(data_iter)
                 except StopIteration:
-                    break  # We've exhausted the dataset. Create a new iterator and start over.
+                    break
                 num_items += 1
                 yield jax.tree.map(lambda x: jax.make_array_from_process_local_data(self._sharding, x), batch)
 

@@ -74,7 +74,7 @@ class AssetsConfig:
 @dataclasses.dataclass(frozen=True)
 class DataConfig:
     # LeRobot repo id. If None, fake data will be created.
-    repo_id: str| list[str] | None = None
+    repo_id: str | None = None
     # Directory within the assets directory containing the data assets.
     asset_id: str | None = None
     # Contains precomputed normalization stats. If None, normalization will not be performed.
@@ -764,7 +764,7 @@ class TrainConfig:
     # will increase memory and CPU usage.
     num_workers: int = 2
     # Number of train steps (batches) to run.
-    num_train_steps: int = 20_000
+    num_train_steps: int = 30_000
 
     # How often (in steps) to log training metrics.
     log_interval: int = 100
@@ -779,7 +779,7 @@ class TrainConfig:
     resume: bool = False
 
     # If true, will enable wandb logging.
-    wandb_enabled: bool = False
+    wandb_enabled: bool = True
 
     # Used to pass metadata to the policy server.
     policy_metadata: dict[str, Any] | None = None
@@ -1314,7 +1314,6 @@ _CONFIGS = [
         ).get_freeze_filter(),
         ema_decay=None,
     ),
-
     # 单帧 effort
     TrainConfig(
         name="pi0_flexiv_effort",
@@ -1339,7 +1338,6 @@ _CONFIGS = [
         ).get_freeze_filter(),
         ema_decay=None,
     ),
-
     # 多帧 effort 历史
     TrainConfig(
         name="pi0_flexiv_effort_history",
