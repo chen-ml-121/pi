@@ -10,7 +10,7 @@ class EffortType(Enum):
     NO = auto()
     """No effort will be used, but TavlaInputs still handles it for norm_stats compute."""
     STATE = auto()
-    """Put current effort into last state[-14:] so it will be consider by action expert."""
+    """Put current effort into last state[-16:] so it will be consider by action expert."""
     LLM = auto()
     """Project current effort into token and pass to LLM with image and language tokens.
     Projector MLP: Linear(in,2*w)->swish->Linear(2*w,w)"""
