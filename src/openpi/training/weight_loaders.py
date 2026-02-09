@@ -58,8 +58,9 @@ class CheckpointWeightLoader(WeightLoader):
 
         # We are loading np.ndarray and relying on the training code to properly convert and shard the params.
         loaded_params = _model.restore_params(download.maybe_download(self.params_path), restore_type=np.ndarray)
+        missing_regex = ".*lora.*" if "effort_proj_in" not in params else ".*lora.*|effort_proj.*"
         # Add all missing LoRA weights.
-        return _merge_params(loaded_params, params, missing_regex=".*lora.*")
+        return _merge_params(loaded_params, params, missing_regex=missing_regex)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -94,6 +95,8 @@ def _merge_params(loaded_params: at.Params, params: at.Params, *, missing_regex:
     """
     flat_ref = flax.traverse_util.flatten_dict(params, sep="/")
     flat_loaded = flax.traverse_util.flatten_dict(loaded_params, sep="/")
+    
+    rng = np.random.RandomState(42)
 
     # First, take all weights that are a subset of the reference weights.
     result = {}

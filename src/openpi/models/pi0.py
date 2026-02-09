@@ -1,3 +1,4 @@
+import dataclasses
 import logging
 
 import einops
@@ -12,6 +13,8 @@ from openpi.models import pi0_config
 import openpi.models.gemma as _gemma
 import openpi.models.siglip as _siglip
 from openpi.shared import array_typing as at
+from openpi.shared.effort_type import EffortType
+import openpi.shared.nnx_utils as nnx_utils
 
 logger = logging.getLogger("openpi")
 
@@ -63,12 +66,102 @@ def posemb_sincos(
     return jnp.concatenate([jnp.sin(sinusoid_input), jnp.cos(sinusoid_input)], axis=-1)
 
 
+@dataclasses.dataclass(frozen=True)
+class Pi0Config(_model.BaseModelConfig):
+    dtype: str = "bfloat16"
+    paligemma_variant: _gemma.Variant = "gemma_2b"
+    action_expert_variant: _gemma.Variant = "gemma_300m"
+
+    # Set the model specific defaults.
+    action_dim: int = 32
+    action_horizon: int = 50
+    max_token_len: int = 48
+
+    # pi05 (adaRMS) support
+    pi05: bool = False
+
+    # effort support
+    effort_type: EffortType = EffortType.NO
+    effort_dim: int = 14
+    effort_dim_in: int = 14
+
+    @property
+    @override
+    def model_type(self) -> _model.ModelType:
+        return _model.ModelType.PI0
+
+    @override
+    def create(self, rng: at.KeyArrayLike) -> "Pi0":
+        return Pi0(self, rngs=nnx.Rngs(rng))
+
+    @override
+    def inputs_spec(self, *, batch_size: int = 1) -> tuple[_model.Observation, _model.Actions]:
+        image_spec = jax.ShapeDtypeStruct([batch_size, *_model.IMAGE_RESOLUTION, 3], jnp.float32)
+        image_mask_spec = jax.ShapeDtypeStruct([batch_size], jnp.bool_)
+
+        with at.disable_typechecking():
+            observation_spec = _model.Observation(
+                images={
+                    "base_0_rgb": image_spec,
+                    "left_wrist_0_rgb": image_spec,
+                    "right_wrist_0_rgb": image_spec,
+                },
+                image_masks={
+                    "base_0_rgb": image_mask_spec,
+                    "left_wrist_0_rgb": image_mask_spec,
+                    "right_wrist_0_rgb": image_mask_spec,
+                },
+                state=jax.ShapeDtypeStruct([batch_size, self.action_dim], jnp.float32),
+                effort=jax.ShapeDtypeStruct([batch_size, self.effort_dim], jnp.float32),
+                tokenized_prompt=jax.ShapeDtypeStruct([batch_size, self.max_token_len], jnp.int32),
+                tokenized_prompt_mask=jax.ShapeDtypeStruct([batch_size, self.max_token_len], bool),
+            )
+        action_spec = jax.ShapeDtypeStruct([batch_size, self.action_horizon, self.action_dim], jnp.float32)
+
+        return observation_spec, action_spec
+
+    def get_freeze_filter(self) -> nnx.filterlib.Filter:
+        """Returns the freeze filter based on the model config."""
+        filters = []
+        has_lora = False
+        gemma_params_filter = nnx_utils.PathRegex(".*llm.*")
+        action_expert_params_filter = nnx_utils.PathRegex(".*llm.*_1.*")
+        if "lora" in self.paligemma_variant:
+            filters.append(
+                gemma_params_filter,
+            )
+            if "lora" not in self.action_expert_variant:
+                # If only freeze gemma params, exclude action expert params.
+                filters.append(
+                    nnx.Not(action_expert_params_filter),
+                )
+            has_lora = True
+        elif "lora" in self.action_expert_variant:
+            filters.append(
+                action_expert_params_filter,
+            )
+            has_lora = True
+
+        if has_lora:
+            # If any lora is used, exclude all lora params.
+            filters.append(
+                nnx.Not(nnx_utils.PathRegex(".*lora.*")),
+            )
+        if not filters:
+            return nnx.Nothing
+        return nnx.All(*filters)
+
+
 class Pi0(_model.BaseModel):
     def __init__(self, config: pi0_config.Pi0Config, rngs: nnx.Rngs):
         super().__init__(config.action_dim, config.action_horizon, config.max_token_len)
         self.pi05 = config.pi05
+        self.effort_type = config.effort_type
+        self.effort_dim = config.effort_dim
+
         paligemma_config = _gemma.get_config(config.paligemma_variant)
         action_expert_config = _gemma.get_config(config.action_expert_variant)
+
         # TODO: rewrite gemma in NNX. For now, use bridge.
         llm = nnx_bridge.ToNNX(
             _gemma.Module(
@@ -89,18 +182,82 @@ class Pi0(_model.BaseModel):
         )
         img.lazy_init(next(iter(config.fake_obs().images.values())), train=False, rngs=rngs)
         self.PaliGemma = nnx.Dict(llm=llm, img=img)
-        self.action_in_proj = nnx.Linear(config.action_dim, action_expert_config.width, rngs=rngs)
+
+        # Effort projection layers (for effort_type support)
+        if self.effort_type in (EffortType.LLM, EffortType.LLM_HIS_C, EffortType.LLM_HIS_T):
+            self.effort_proj_in = nnx.Linear(config.effort_dim_in, 2 * paligemma_config.width, rngs=rngs)
+            self.effort_proj_out = nnx.Linear(2 * paligemma_config.width, paligemma_config.width, rngs=rngs)
+        elif self.effort_type in (EffortType.EXPERT, EffortType.EXPERT_HIS_C, EffortType.EXPERT_HIS_T,
+                                  EffortType.EXPERT_HIS_C_FUT, EffortType.EXPERT_HIS_C_L_FUT):
+            self.effort_proj_in = nnx.Linear(config.effort_dim_in, 2 * action_expert_config.width, rngs=rngs)
+            self.effort_proj_out = nnx.Linear(2 * action_expert_config.width, action_expert_config.width, rngs=rngs)
+        else:
+            self.effort_proj_in = None
+            self.effort_proj_out = None
+
+        # Action input projection
+        if self.effort_type in (EffortType.EXPERT_FUT, EffortType.EXPERT_HIS_C_FUT, EffortType.EXPERT_HIS_C_L_FUT):
+            self.action_in_proj = nnx.Linear(config.action_dim + config.effort_dim, action_expert_config.width, rngs=rngs)
+            self.action_out_proj = nnx.Linear(action_expert_config.width, config.action_dim + config.effort_dim, rngs=rngs)
+        else:
+            self.action_in_proj = nnx.Linear(config.action_dim, action_expert_config.width, rngs=rngs)
+            self.action_out_proj = nnx.Linear(action_expert_config.width, config.action_dim, rngs=rngs)
+
+        # Time/action MLP layers (different for pi05 vs non-pi05)
         if config.pi05:
             self.time_mlp_in = nnx.Linear(action_expert_config.width, action_expert_config.width, rngs=rngs)
             self.time_mlp_out = nnx.Linear(action_expert_config.width, action_expert_config.width, rngs=rngs)
+            self.state_proj = None  # pi05 doesn't use state_proj
         else:
             self.state_proj = nnx.Linear(config.action_dim, action_expert_config.width, rngs=rngs)
             self.action_time_mlp_in = nnx.Linear(2 * action_expert_config.width, action_expert_config.width, rngs=rngs)
             self.action_time_mlp_out = nnx.Linear(action_expert_config.width, action_expert_config.width, rngs=rngs)
-        self.action_out_proj = nnx.Linear(action_expert_config.width, config.action_dim, rngs=rngs)
+            self.time_mlp_in = None
+            self.time_mlp_out = None
 
         # This attribute gets automatically set by model.train() and model.eval().
         self.deterministic = True
+
+    def _project_effort(self, effort: at.Float[at.Array, "b *d"]) -> at.Float[at.Array, "b emb"]:
+        effort_hidden = self.effort_proj_in(effort)
+        effort_hidden = nnx.swish(effort_hidden)
+        return self.effort_proj_out(effort_hidden)
+
+    def _process_effort_tokens(self, obs: _model.Observation, mode: str) -> tuple[list, list, list]:
+        tokens_list = []
+        input_mask_list = []
+        ar_mask_list = []
+
+        # suffix token will not be attended by postfix
+        ar_mask_value = mode == "suffix"
+
+        if ((mode == "prefix" and self.effort_type in (EffortType.LLM, EffortType.LLM_HIS_C, EffortType.LLM_HIS_T)) or
+            (mode == "suffix" and self.effort_type in (EffortType.EXPERT, EffortType.EXPERT_HIS_C, EffortType.EXPERT_HIS_T,
+                                                       EffortType.EXPERT_HIS_C_FUT, EffortType.EXPERT_HIS_C_L_FUT))):
+
+            if self.effort_type in (EffortType.LLM, EffortType.EXPERT):
+                effort_token = self._project_effort(obs.effort[:, -1])[:, None, :]  # assert last offset is 0 (current)
+                tokens_list.append(effort_token)
+                input_mask_list.append(jnp.ones(effort_token.shape[:2], dtype=jnp.bool_))
+                ar_mask_list.append(ar_mask_value)
+
+            elif self.effort_type in (EffortType.LLM_HIS_C, EffortType.EXPERT_HIS_C,
+                                      EffortType.EXPERT_HIS_C_FUT, EffortType.EXPERT_HIS_C_L_FUT):
+                batch_size, _, _ = obs.effort.shape
+                effort_flat = obs.effort.reshape(batch_size, -1)
+                effort_token = self._project_effort(effort_flat)[:, None, :]
+                tokens_list.append(effort_token)
+                input_mask_list.append(jnp.ones(effort_token.shape[:2], dtype=jnp.bool_))
+                ar_mask_list.append(ar_mask_value)
+
+            elif self.effort_type in (EffortType.LLM_HIS_T, EffortType.EXPERT_HIS_T):
+                for i in range(obs.effort.shape[1]):
+                    effort_token = self._project_effort(obs.effort[:, i])[:, None, :]
+                    tokens_list.append(effort_token)
+                    input_mask_list.append(jnp.ones(effort_token.shape[:2], dtype=jnp.bool_))
+                    ar_mask_list.append(ar_mask_value)
+
+        return tokens_list, input_mask_list, ar_mask_list
 
     @at.typecheck
     def embed_prefix(
@@ -109,6 +266,7 @@ class Pi0(_model.BaseModel):
         input_mask = []
         ar_mask = []
         tokens = []
+
         # embed images
         for name in obs.images:
             image_tokens, _ = self.PaliGemma.img(obs.images[name], train=False)
@@ -131,6 +289,13 @@ class Pi0(_model.BaseModel):
             input_mask.append(obs.tokenized_prompt_mask)
             # full attention between image and language inputs
             ar_mask += [False] * tokenized_inputs.shape[1]
+
+        # add effort tokens (for prefix mode)
+        effort_tokens, effort_input_mask, effort_ar_mask = self._process_effort_tokens(obs, mode="prefix")
+        tokens.extend(effort_tokens)
+        input_mask.extend(effort_input_mask)
+        ar_mask.extend(effort_ar_mask)
+
         tokens = jnp.concatenate(tokens, axis=1)
         input_mask = jnp.concatenate(input_mask, axis=1)
         ar_mask = jnp.array(ar_mask)
@@ -148,8 +313,16 @@ class Pi0(_model.BaseModel):
         input_mask = []
         ar_mask = []
         tokens = []
+
+        # Add effort tokens at the beginning of suffix (except for EXPERT_HIS_C_L_FUT)
+        if self.effort_type != EffortType.EXPERT_HIS_C_L_FUT:
+            effort_tokens, effort_input_mask, effort_ar_mask = self._process_effort_tokens(obs, mode="suffix")
+            tokens.extend(effort_tokens)
+            input_mask.extend(effort_input_mask)
+            ar_mask.extend(effort_ar_mask)
+
+        # Add state token (only for non-pi05 mode)
         if not self.pi05:
-            # add a single state token
             state_token = self.state_proj(obs.state)[:, None, :]
             tokens.append(state_token)
             input_mask.append(jnp.ones((obs.state.shape[0], 1), dtype=jnp.bool_))
@@ -159,6 +332,7 @@ class Pi0(_model.BaseModel):
         action_tokens = self.action_in_proj(noisy_actions)
         # embed timestep using sine-cosine positional encoding with sensitivity in the range [0, 1]
         time_emb = posemb_sincos(timestep, self.action_in_proj.out_features, min_period=4e-3, max_period=4.0)
+
         if self.pi05:
             # time MLP (for adaRMS)
             time_emb = self.time_mlp_in(time_emb)
@@ -176,10 +350,19 @@ class Pi0(_model.BaseModel):
             action_time_tokens = self.action_time_mlp_out(action_time_tokens)
             action_expert_tokens = action_time_tokens
             adarms_cond = None
+
         tokens.append(action_expert_tokens)
         input_mask.append(jnp.ones(action_expert_tokens.shape[:2], dtype=jnp.bool_))
         # image/language/state inputs do not attend to action tokens
         ar_mask += [True] + ([False] * (self.action_horizon - 1))
+
+        # Add effort tokens at the end of suffix (only for EXPERT_HIS_C_L_FUT)
+        if self.effort_type == EffortType.EXPERT_HIS_C_L_FUT:
+            effort_tokens, effort_input_mask, effort_ar_mask = self._process_effort_tokens(obs, mode="suffix")
+            tokens.extend(effort_tokens)
+            input_mask.extend(effort_input_mask)
+            ar_mask.extend(effort_ar_mask)
+
         tokens = jnp.concatenate(tokens, axis=1)
         input_mask = jnp.concatenate(input_mask, axis=1)
         ar_mask = jnp.array(ar_mask)
@@ -190,7 +373,15 @@ class Pi0(_model.BaseModel):
         self, rng: at.KeyArrayLike, observation: _model.Observation, actions: _model.Actions, *, train: bool = False
     ) -> at.Float[at.Array, "*b ah"]:
         preprocess_rng, noise_rng, time_rng = jax.random.split(rng, 3)
-        observation = _model.preprocess_observation(preprocess_rng, observation, train=train)
+        observation = _model.preprocess_observation(preprocess_rng, observation, train=train, effort_type=self.effort_type)
+
+        # Handle effort future prediction mode
+        if self.effort_type in (EffortType.EXPERT_FUT, EffortType.EXPERT_HIS_C_FUT, EffortType.EXPERT_HIS_C_L_FUT):
+            future_steps = actions.shape[1]
+            future_effort = observation.effort[:, -future_steps:, :]
+            assert actions.shape[-1] == self.action_dim
+            observation = observation.replace(effort=observation.effort[:, :-future_steps, :])
+            actions = jnp.concatenate([actions, future_effort], axis=-1)
 
         batch_shape = actions.shape[:-2]
         noise = jax.random.normal(noise_rng, actions.shape)
@@ -209,9 +400,20 @@ class Pi0(_model.BaseModel):
         (prefix_out, suffix_out), _ = self.PaliGemma.llm(
             [prefix_tokens, suffix_tokens], mask=attn_mask, positions=positions, adarms_cond=[None, adarms_cond]
         )
-        v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
 
-        return jnp.mean(jnp.square(v_t - u_t), axis=-1)
+        # Extract action output based on effort_type
+        if self.effort_type != EffortType.EXPERT_HIS_C_L_FUT:
+            v_t = self.action_out_proj(suffix_out[:, -self.action_horizon:])
+        else:
+            v_t = self.action_out_proj(suffix_out[:, -self.action_horizon - 1:-1])
+
+        # Compute loss
+        if self.effort_type in (EffortType.EXPERT_FUT, EffortType.EXPERT_HIS_C_FUT, EffortType.EXPERT_HIS_C_L_FUT):
+            action_loss = jnp.mean(jnp.square(v_t[..., :self.action_dim] - u_t[..., :self.action_dim]), axis=-1)
+            effort_loss = jnp.mean(jnp.square(v_t[..., self.action_dim:] - u_t[..., self.action_dim:]), axis=-1)
+            return action_loss + 0.1 * effort_loss
+        else:
+            return jnp.mean(jnp.square(v_t - u_t), axis=-1)
 
     @override
     def sample_actions(
@@ -222,13 +424,18 @@ class Pi0(_model.BaseModel):
         num_steps: int | at.Int[at.Array, ""] = 10,
         noise: at.Float[at.Array, "b ah ad"] | None = None,
     ) -> _model.Actions:
-        observation = _model.preprocess_observation(None, observation, train=False)
+        observation = _model.preprocess_observation(None, observation, train=False, effort_type=self.effort_type)
         # note that we use the convention more common in diffusion literature, where t=1 is noise and t=0 is the target
         # distribution. yes, this is the opposite of the pi0 paper, and I'm sorry.
         dt = -1.0 / num_steps
         batch_size = observation.state.shape[0]
+
+        # Initialize noise based on effort_type
         if noise is None:
-            noise = jax.random.normal(rng, (batch_size, self.action_horizon, self.action_dim))
+            if self.effort_type in (EffortType.EXPERT_FUT, EffortType.EXPERT_HIS_C_FUT, EffortType.EXPERT_HIS_C_L_FUT):
+                noise = jax.random.normal(rng, (batch_size, self.action_horizon, self.action_dim + self.effort_dim))
+            else:
+                noise = jax.random.normal(rng, (batch_size, self.action_horizon, self.action_dim))
 
         # first fill KV cache with a forward pass of the prefix
         prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
@@ -266,7 +473,12 @@ class Pi0(_model.BaseModel):
                 adarms_cond=[None, adarms_cond],
             )
             assert prefix_out is None
-            v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
+
+            # Extract action output based on effort_type
+            if self.effort_type != EffortType.EXPERT_HIS_C_L_FUT:
+                v_t = self.action_out_proj(suffix_out[:, -self.action_horizon:])
+            else:
+                v_t = self.action_out_proj(suffix_out[:, -self.action_horizon - 1:-1])
 
             return x_t + dt * v_t, time + dt
 
@@ -276,4 +488,9 @@ class Pi0(_model.BaseModel):
             return time >= -dt / 2
 
         x_0, _ = jax.lax.while_loop(cond, step, (noise, 1.0))
+
+        # Extract only action dimensions if effort was concatenated
+        if self.effort_type in (EffortType.EXPERT_FUT, EffortType.EXPERT_HIS_C_FUT, EffortType.EXPERT_HIS_C_L_FUT):
+            x_0 = x_0[..., :self.action_dim]
+
         return x_0

@@ -1,13 +1,16 @@
 from collections.abc import Iterator, Sequence
+import json
 import logging
 import multiprocessing
 import os
+from pathlib import Path
 import typing
 from typing import Literal, Protocol, SupportsIndex, TypeVar
 
 import jax
 import jax.numpy as jnp
 import lerobot.datasets.lerobot_dataset as lerobot_dataset
+from lerobot.constants import HF_LEROBOT_HOME
 import numpy as np
 import torch
 from torch.utils.data import dataloader
@@ -17,10 +20,11 @@ import openpi.models.model as _model
 import openpi.training.config as _config
 from openpi.training.droid_rlds_dataset import DroidRldsDataset
 import openpi.transforms as _transforms
+from openpi.shared.effort_type import EffortType
 
 def default_collate_override(batch):
-  dataloader._use_shared_memory = False
-  return dataloader.default_collate(batch)
+    dataloader._use_shared_memory = False
+    return dataloader.default_collate(batch)
 
 setattr(dataloader, 'default_collate', default_collate_override)
 
@@ -70,6 +74,15 @@ class TransformedDataset(Dataset[T_co]):
         return self._transform(self._dataset[index])
 
     def __len__(self) -> int:
+        return len(self._dataset)
+
+    @property
+    def num_frames(self) -> int:
+        """Return the number of frames in the underlying dataset."""
+        if hasattr(self._dataset, 'hf_dataset') and self._dataset.hf_dataset is not None:
+            return len(self._dataset.hf_dataset)
+        if hasattr(self._dataset, 'meta'):
+            return self._dataset.meta.total_frames
         return len(self._dataset)
 
 
@@ -138,6 +151,42 @@ class FakeDataset(Dataset):
         return self._num_samples
 
 
+def load_excluded_episodes_from_jsonl(jsonl_path: str | Path) -> set[int]:
+    """Load episode indices to exclude from a JSONL file."""
+    excluded = set()
+    if not Path(jsonl_path).exists():
+        return excluded
+    with open(jsonl_path, "r") as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                item = json.loads(line)
+                excluded.add(item["episode_index"])
+    return excluded
+
+
+def get_valid_episodes(
+    dataset_meta: lerobot_dataset.LeRobotDatasetMetadata,
+    excluded_jsonl: str | Path | None = None,
+) -> list[int] | None:
+    """Get list of valid episode indices after excluding specified episodes.
+    
+    Returns None if no exclusion file exists or no episodes are excluded.
+    """
+    if excluded_jsonl is None or not Path(excluded_jsonl).exists():
+        return None
+    
+    excluded = load_excluded_episodes_from_jsonl(excluded_jsonl)
+    if not excluded:
+        return None
+    
+    all_episodes = set(range(dataset_meta.total_episodes))
+    valid_episodes = sorted(all_episodes - excluded)
+    logging.info(f"Total episodes: {dataset_meta.total_episodes}, excluded: {len(excluded)}, valid: {len(valid_episodes)}")
+    
+    return valid_episodes
+
+
 def create_torch_dataset(
     data_config: _config.DataConfig, action_horizon: int, model_config: _model.BaseModelConfig
 ) -> Dataset:
@@ -148,60 +197,62 @@ def create_torch_dataset(
     if repo_id == "fake":
         return FakeDataset(model_config, num_samples=1024)
 
-    # dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id)
-    # dataset = lerobot_dataset.LeRobotDataset(
-    #     data_config.repo_id,
-    #     delta_timestamps={
-    #         key: [t / dataset_meta.fps for t in range(action_horizon)] for key in data_config.action_sequence_keys
-    #     },
-    # )
+    # Determine dataset class based on repo_id type
+    is_multi_dataset = isinstance(repo_id, list)
+    if is_multi_dataset:
+        dataset_class = lerobot_dataset.MultiLeRobotDataset
+        primary_repo_id = repo_id[0]
+    else:
+        dataset_class = lerobot_dataset.LeRobotDataset
+        primary_repo_id = repo_id
+
+    # Get metadata (assume all repos have the same fps for multi-dataset)
+    dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(primary_repo_id)
+
+    # Build delta_timestamps
+    delta_timestamps = {
+        key: [t / dataset_meta.fps for t in range(action_horizon)]
+        for key in data_config.action_sequence_keys
+    }
+
+    # Add effort history timestamps if configured
+    effort_history = getattr(data_config, 'effort_history', None)
+    effort_type = getattr(model_config, 'effort_type', EffortType.NO)
     
-    import json
-    from pathlib import Path
-    from lerobot.constants import HF_LEROBOT_HOME
-
-    def load_excluded_episodes_from_jsonl(jsonl_path: str | Path) -> set[int]:
-        """从 JSONL 文件加载要排除的 episode indices"""
-        excluded = set()
-        with open(jsonl_path, "r") as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    item = json.loads(line)
-                    excluded.add(item["episode_index"])
-        return excluded
-
-    def get_valid_episodes(
-        dataset_meta: lerobot_dataset.LeRobotDatasetMetadata,
-        excluded_jsonl: str | Path | None = None,
-    ) -> list[int]:
-        """获取有效的 episode 列表"""
-        all_episodes = set(range(dataset_meta.total_episodes))
-        excluded = load_excluded_episodes_from_jsonl(excluded_jsonl) if excluded_jsonl else set()
-        valid_episodes = sorted(all_episodes - excluded)
-        print(f"总 episodes: {dataset_meta.total_episodes}, 排除: {len(excluded)}, 有效: {len(valid_episodes)}")
+    if effort_history is not None:
+        delta_timestamps["observation.effort"] = [t / dataset_meta.fps for t in effort_history]
         
-        return valid_episodes
+        # Add future effort timestamps for certain effort types
+        if effort_type in (EffortType.EXPERT_FUT, EffortType.EXPERT_HIS_C_FUT, EffortType.EXPERT_HIS_C_L_FUT):
+            delta_timestamps["observation.effort"] += [(t + 1) / dataset_meta.fps for t in range(action_horizon)]
 
-    # 使用
-    dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(data_config.repo_id)
+    # Check for quality check file to exclude episodes (single dataset only)
+    valid_episodes = None
+    if not is_multi_dataset:
+        quality_check_path = HF_LEROBOT_HOME / repo_id / "meta" / "quality_check.jsonl"
+        valid_episodes = get_valid_episodes(dataset_meta, excluded_jsonl=quality_check_path)
 
-    valid_episodes = get_valid_episodes(
-        dataset_meta,
-        excluded_jsonl=HF_LEROBOT_HOME / repo_id / "meta" / "quality_check.jsonl"
-    )
+    # Create dataset
+    dataset_kwargs = {
+        "delta_timestamps": delta_timestamps,
+    }
+    if valid_episodes is not None:
+        dataset_kwargs["episodes"] = valid_episodes
 
-    dataset = lerobot_dataset.LeRobotDataset(
-        data_config.repo_id,
-        delta_timestamps={
-            key: [t / dataset_meta.fps for t in range(action_horizon)]
-            for key in data_config.action_sequence_keys
-        },
-        episodes=valid_episodes,
-    )
+    dataset = dataset_class(repo_id, **dataset_kwargs)
 
+    # Apply prompt transform if configured
     if data_config.prompt_from_task:
-        dataset = TransformedDataset(dataset, [_transforms.PromptFromLeRobotTask(dataset_meta.tasks)])
+        if is_multi_dataset:
+            # For multi-dataset, apply transform to each sub-dataset
+            for idx, single_repo_id in enumerate(repo_id):
+                single_meta = lerobot_dataset.LeRobotDatasetMetadata(single_repo_id)
+                dataset._datasets[idx] = TransformedDataset(
+                    dataset._datasets[idx], 
+                    [_transforms.PromptFromLeRobotTask(single_meta.tasks)]
+                )
+        else:
+            dataset = TransformedDataset(dataset, [_transforms.PromptFromLeRobotTask(dataset_meta.tasks)])
 
     return dataset
 
@@ -228,6 +279,7 @@ def transform_dataset(dataset: Dataset, data_config: _config.DataConfig, *, skip
     """Transform the dataset by applying the data transforms."""
     norm_stats = {}
     if data_config.repo_id != "fake" and not skip_norm_stats:
+        logging.debug(f'data_config: {data_config}')
         if data_config.norm_stats is None:
             raise ValueError(
                 "Normalization stats not found. "
@@ -341,6 +393,7 @@ def create_torch_data_loader(
 
     Args:
         data_config: The data configuration.
+        model_config: The model configuration.
         action_horizon: The action horizon.
         batch_size: The batch size.
         sharding: The sharding to use for the data loader. If None, the data loader will
@@ -353,6 +406,7 @@ def create_torch_data_loader(
         num_workers: The number of worker processes to use. If zero, the data loader will
             execute in the main process.
         seed: The seed to use for shuffling the data.
+        framework: The framework to use ("jax" or "pytorch").
     """
     dataset = create_torch_dataset(data_config, action_horizon, model_config)
     dataset = transform_dataset(dataset, data_config, skip_norm_stats=skip_norm_stats)
@@ -383,7 +437,7 @@ def create_torch_data_loader(
                 shuffle=shuffle,
                 seed=seed,
             )
-         
+
     logging.info(f"local_batch_size: {local_batch_size}")
     data_loader = TorchDataLoader(
         dataset,
@@ -426,6 +480,7 @@ def create_rlds_data_loader(
         num_batches: Determines the number of batches to return. If the number exceeds the
             number of batches in the dataset, the data loader will loop over the dataset.
             If not provided, will iterate over the dataset indefinitely.
+        framework: The framework to use.
     """
     if framework == "pytorch":
         raise NotImplementedError("PyTorch RLDS data loader is not supported yet")
@@ -501,6 +556,7 @@ class TorchDataLoader:
             local_batch_size: The local batch size for each process.
             sharding: The sharding to use for the data loader.
             shuffle: Whether to shuffle the data.
+            sampler: Optional sampler for distributed training.
             num_batches: If provided, determines the number of returned batches. If the
                 number is larger than the number of batches in the dataset, the data loader
                 will loop over the dataset. If not provided, will iterate over the dataset
@@ -508,6 +564,7 @@ class TorchDataLoader:
             num_workers: The number of worker processes to use. If zero, the data loader will
                 execute in the main process.
             seed: The seed to use for shuffling the data.
+            framework: The framework to use ("jax" or "pytorch").
         """
         if len(dataset) < local_batch_size:
             raise ValueError(f"Local batch size ({local_batch_size}) is larger than the dataset size ({len(dataset)}).")

@@ -90,27 +90,62 @@ def main(config_name: str, max_frames: int | None = None):
     config = _config.get_config(config_name)
     data_config = config.data.create(config.assets_dirs, config.model)
 
+    # Determine the list of datasets to process
     if data_config.rlds_data_dir is not None:
-        data_loader, num_batches = create_rlds_dataloader(
-            data_config, config.model.action_horizon, config.batch_size, max_frames
-        )
+        # RLDS mode: single dataset, no repo_id needed
+        datasets = [None]
+    elif data_config.repo_id is None:
+        raise ValueError("Data config must have a repo_id or rlds_data_dir")
+    elif isinstance(data_config.repo_id, str):
+        datasets = [data_config.repo_id]
+    elif isinstance(data_config.repo_id, list):
+        print("Computing norm stats for multiple repos:", data_config.repo_id)
+        datasets = data_config.repo_id
     else:
-        data_loader, num_batches = create_torch_dataloader(
-            data_config, config.model.action_horizon, config.batch_size, config.model, config.num_workers, max_frames
-        )
+        raise ValueError("Data config repo_id must be a string or list of strings")
 
-    keys = ["state", "actions"]
-    stats = {key: normalize.RunningStats() for key in keys}
+    for data_id in datasets:
+        if data_id is not None:
+            print(f"Computing norm stats for repo: {data_id}")
+            # Update repo_id for this iteration
+            object.__setattr__(data_config, "repo_id", data_id)
 
-    for batch in tqdm.tqdm(data_loader, total=num_batches, desc="Computing stats"):
-        for key in keys:
-            stats[key].update(np.asarray(batch[key]))
+        # Create appropriate data loader
+        if data_config.rlds_data_dir is not None and data_id is None:
+            data_loader, num_batches = create_rlds_dataloader(
+                data_config, config.model.action_horizon, config.batch_size, max_frames
+            )
+        else:
+            data_loader, num_batches = create_torch_dataloader(
+                data_config, config.model.action_horizon, config.batch_size,
+                config.model, config.num_workers, max_frames
+            )
 
-    norm_stats = {key: stats.get_statistics() for key, stats in stats.items()}
+        # Determine keys to compute statistics for
+        keys = ["state", "actions"]
+        if getattr(config.data, "effort_history", False):
+            keys.append("effort")
 
-    output_path = config.assets_dirs / data_config.repo_id
-    print(f"Writing stats to: {output_path}")
-    normalize.save(output_path, norm_stats)
+        stats = {key: normalize.RunningStats() for key in keys}
+
+        for batch in tqdm.tqdm(data_loader, total=num_batches, desc="Computing stats"):
+            for key in keys:
+                values = np.asarray(batch[key])
+                # Flatten to (num_samples, feature_dim) for statistics computation
+                if values.ndim > 2:
+                    values = values.reshape(-1, values.shape[-1])
+                stats[key].update(values)
+
+        norm_stats = {key: s.get_statistics() for key, s in stats.items()}
+
+        # Determine output path
+        if data_id is not None:
+            output_path = config.assets_dirs / data_id
+        else:
+            output_path = config.assets_dirs / "norm_stats"
+
+        print(f"Writing stats to: {output_path}")
+        normalize.save(output_path, norm_stats)
 
 
 if __name__ == "__main__":

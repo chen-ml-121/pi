@@ -19,6 +19,7 @@ import torch
 
 from openpi.models_pytorch import pi0_pytorch
 from openpi.shared import image_tools
+from openpi.shared.effort_type import EffortType
 import openpi.shared.array_typing as at
 
 logger = logging.getLogger("openpi")
@@ -64,6 +65,7 @@ IMAGE_RESOLUTION = (224, 224)
 #         ...  # Masks for additional views
 #     },
 #     "state": float32[*b, s],  # Low-dimensional robot state
+#     "effort": float32[*b, e],  # Effort
 #     "tokenized_prompt": int32[*b, l],  # Optional, tokenized language prompt
 #     "tokenized_prompt_mask": bool[*b, l],  # Optional, mask for tokenized prompt
 #     "token_ar_mask": int32[*b, l],  # Optional, autoregressive mask for FAST model
@@ -76,10 +78,11 @@ IMAGE_RESOLUTION = (224, 224)
 #   *b = batch dimensions
 #   h,w = image height/width
 #   s = state dimension
+#   e = effort dimension
 #   l = sequence length
 #
 @at.typecheck
-@struct.dataclass
+@struct.dataclass(frozen=False)
 class Observation(Generic[ArrayT]):
     """Holds observations, i.e., inputs to the model.
 
@@ -93,6 +96,8 @@ class Observation(Generic[ArrayT]):
     image_masks: dict[str, at.Bool[ArrayT, "*b"]]
     # Low-dimensional robot state.
     state: at.Float[ArrayT, "*b s"]
+    # Effort(joint torque).
+    effort: at.Float[ArrayT, "*b n e"] | None = None
 
     # Tokenized prompt.
     tokenized_prompt: at.Int[ArrayT, "*b l"] | None = None
@@ -122,6 +127,7 @@ class Observation(Generic[ArrayT]):
             images=data["image"],
             image_masks=data["image_mask"],
             state=data["state"],
+            effort=data.get("effort", None),
             tokenized_prompt=data.get("tokenized_prompt"),
             tokenized_prompt_mask=data.get("tokenized_prompt_mask"),
             token_ar_mask=data.get("token_ar_mask"),
@@ -148,6 +154,7 @@ def preprocess_observation(
     train: bool = False,
     image_keys: Sequence[str] = IMAGE_KEYS,
     image_resolution: tuple[int, int] = IMAGE_RESOLUTION,
+    effort_type: EffortType = EffortType.NO,
 ) -> Observation:
     """Preprocess the observations by performing image augmentations (if train=True), resizing (if necessary), and
     filling in a default image mask (if necessary).
@@ -196,11 +203,24 @@ def preprocess_observation(
             out_masks[key] = jnp.ones(batch_shape, dtype=jnp.bool)
         else:
             out_masks[key] = jnp.asarray(observation.image_masks[key])
+    
+    state = observation.state
+
+    match effort_type:
+        case EffortType.NO:
+            effort = None
+        case EffortType.STATE:
+            effort_dim = observation.effort.shape[-1]
+            state = state.at[...,-effort_dim:].set(observation.effort[:,-1])
+            effort = None
+        case _:
+            effort = observation.effort
 
     return Observation(
         images=out_images,
         image_masks=out_masks,
-        state=observation.state,
+        state=state,
+        effort=effort,
         tokenized_prompt=observation.tokenized_prompt,
         tokenized_prompt_mask=observation.tokenized_prompt_mask,
         token_ar_mask=observation.token_ar_mask,
