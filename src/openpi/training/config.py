@@ -1292,13 +1292,10 @@ _CONFIGS = [
     #
     # ALOHA Sim configs. This config is used to demonstrate how to train on a simple simulated environment.
     #
-    # 基线配置（无 effort）
+    # 基线配置（无 effort）- Pi05 版本
     TrainConfig(
-        name="pi0_flexiv_baseline",
-        model=pi0_config.Pi0Config(
-            paligemma_variant="gemma_2b_lora",
-            action_expert_variant="gemma_300m_lora",
-        ),
+        name="pi05_flexiv_baseline",
+        model=pi0_config.Pi0Config(pi05=True),
         data=FlexivTavlaDataConfig(
             repo_id="flexiv/your_dataset",
             default_prompt="do something",
@@ -1307,19 +1304,21 @@ _CONFIGS = [
                 asset_id="flexiv/your_dataset/meta",
             ),
         ),
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi0_base/params"),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=1000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("/robby/share/robbyvla/zhihuan/cache/openpi/openpi-assets/checkpoints/pi05_base/params"),
         num_train_steps=30_000,
-        freeze_filter=pi0_config.Pi0Config(
-            paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"
-        ).get_freeze_filter(),
-        ema_decay=None,
+        batch_size=256,
     ),
-    # 单帧 effort
+    # 单帧 effort - Pi05 版本
     TrainConfig(
-        name="pi0_flexiv_effort",
+        name="pi05_flexiv_effort",
         model=pi0_config.Pi0Config(
-            paligemma_variant="gemma_2b_lora",
-            action_expert_variant="gemma_300m_lora",
+            pi05=True,
             effort_type=EffortType.EXPERT,
         ),
         data=FlexivTavlaDataConfig(
@@ -1331,19 +1330,21 @@ _CONFIGS = [
                 asset_id="flexiv/your_dataset/meta",
             ),
         ),
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi0_base/params"),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=1000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("/robby/share/robbyvla/zhihuan/cache/openpi/openpi-assets/checkpoints/pi05_base/params"),
         num_train_steps=30_000,
-        freeze_filter=pi0_config.Pi0Config(
-            paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"
-        ).get_freeze_filter(),
-        ema_decay=None,
+        batch_size=256,
     ),
-    # 多帧 effort 历史
+    # 多帧 effort 历史 - Pi05 版本
     TrainConfig(
-        name="pi0_flexiv_effort_history",
+        name="pi05_flexiv_effort_history",
         model=pi0_config.Pi0Config(
-            paligemma_variant="gemma_2b_lora",
-            action_expert_variant="gemma_300m_lora",
+            pi05=True,
             effort_type=EffortType.EXPERT_HIS_C,
         ),
         data=FlexivTavlaDataConfig(
@@ -1355,12 +1356,15 @@ _CONFIGS = [
                 asset_id="flexiv/your_dataset/meta",
             ),
         ),
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi0_base/params"),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=1000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("/robby/share/robbyvla/zhihuan/cache/openpi/openpi-assets/checkpoints/pi05_base/params"),
         num_train_steps=30_000,
-        freeze_filter=pi0_config.Pi0Config(
-            paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"
-        ).get_freeze_filter(),
-        ema_decay=None,
+        batch_size=256,
     ),
     # This config is used to demonstrate how to train on a simple simulated environment.
     TrainConfig(

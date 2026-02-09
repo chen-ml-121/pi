@@ -82,8 +82,8 @@ class Pi0Config(_model.BaseModelConfig):
 
     # effort support
     effort_type: EffortType = EffortType.NO
-    effort_dim: int = 14
-    effort_dim_in: int = 14
+    effort_dim: int = 12
+    effort_dim_in: int = 12
 
     @property
     @override
