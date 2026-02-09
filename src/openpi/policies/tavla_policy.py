@@ -7,6 +7,24 @@ from openpi import transforms
 from openpi.models import model as _model
 
 
+def make_flexiv_example() -> dict:
+    """Creates a random input example for the flexiv policy."""
+    return {
+        "observation.state": np.random.rand(16).astype(np.float32),
+        "observation.images.cam1": np.random.randint(256, size=(224, 224, 3), dtype=np.uint8),
+        "observation.images.cam2": np.random.randint(256, size=(224, 224, 3), dtype=np.uint8),
+        "observation.images.cam3": np.random.randint(256, size=(224, 224, 3), dtype=np.uint8),
+        "prompt": "do something",
+    }
+
+
+def make_flexiv_example_with_effort() -> dict:
+    """Creates a random input example for the flexiv policy with effort."""
+    example = make_flexiv_example()
+    example["observation.effort"] = np.random.rand(16).astype(np.float32)
+    return example
+
+
 def _parse_image(image) -> np.ndarray:
     image = np.asarray(image)
     if np.issubdtype(image.dtype, np.floating):
@@ -17,58 +35,43 @@ def _parse_image(image) -> np.ndarray:
 
 
 @dataclasses.dataclass(frozen=True)
-class TavlaInputs(transforms.DataTransformFn):
-    """Inputs for the Tavla policy.
-
-    Expected inputs:
-    - images: dict[name, img] where img is [channel, height, width].
-    - state: [14]
-    - effort: [history, 14]
-    - actions: [action_horizon, 14]
+class FlexivInputs(transforms.DataTransformFn):
+    """
+    Flexiv 机械臂的输入转换。
+    支持 3 个相机输入和可选的 effort 数据。
     """
 
-    # The action dimension of the model. Will be used to pad state and actions.
-    action_dim: int
+    model_type: _model.ModelType = _model.ModelType.PI0
 
     def __call__(self, data: dict) -> dict:
-        # Get the state. We are padding from 14 to the model action dim.
-        state = transforms.pad_to_dim(data["state"], self.action_dim)
-
-        in_images = data["images"]
-
-        # Assume that base image always exists.
-        base_image = _parse_image(in_images["cam_high"])
-
-        images = {
-            "base_0_rgb": base_image,
-        }
-        image_masks = {
-            "base_0_rgb": np.True_,
-        }
-
-        # Add the extra images.
-        extra_image_names = {
-            "left_wrist_0_rgb": "cam_left_wrist",
-            "right_wrist_0_rgb": "cam_right_wrist",
-        }
-        for dest, source in extra_image_names.items():
-            images[dest] = _parse_image(in_images[source])
-            image_masks[dest] = np.True_
+        # 从 repack 后的格式读取
+        base_image = _parse_image(data["images"]["cam_high"])
+        wrist_image_1 = _parse_image(data["images"]["cam_left_wrist"])
+        wrist_image_2 = _parse_image(data["images"]["cam_right_wrist"])
 
         inputs = {
-            "image": images,
-            "image_mask": image_masks,
-            "state": state,
+            "state": data["state"],
+            "image": {
+                "base_0_rgb": base_image,
+                "left_wrist_0_rgb": wrist_image_1,
+                "right_wrist_0_rgb": wrist_image_2,
+            },
+            "image_mask": {
+                "base_0_rgb": np.True_,
+                "left_wrist_0_rgb": np.True_,
+                "right_wrist_0_rgb": np.True_,
+            },
         }
 
+        # 处理 effort 数据
         if "effort" in data:
             inputs["effort"] = data["effort"]
 
-        # Actions are only available during training.
+        # Actions 只在训练时存在
         if "actions" in data:
-            actions = np.asarray(data["actions"])
-            inputs["actions"] = transforms.pad_to_dim(actions, self.action_dim)
+            inputs["actions"] = data["actions"]
 
+        # Prompt
         if "prompt" in data:
             inputs["prompt"] = data["prompt"]
 
@@ -76,10 +79,13 @@ class TavlaInputs(transforms.DataTransformFn):
 
 
 @dataclasses.dataclass(frozen=True)
-class TavlaOutputs(transforms.DataTransformFn):
-    """Outputs for the Tavla policy."""
+class FlexivOutputs(transforms.DataTransformFn):
+    """
+    Flexiv 机械臂的输出转换。
+    Flexiv 双臂: 16 维 actions (每臂 7 dofs + 1 gripper)
+    """
+    
+    action_dim: int = 16
 
     def __call__(self, data: dict) -> dict:
-        # Only return the first 14 dims.
-        actions = np.asarray(data["actions"][:, :14])
-        return {"actions": actions}
+        return {"actions": np.asarray(data["actions"][:, :self.action_dim])}
