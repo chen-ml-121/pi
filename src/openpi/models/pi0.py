@@ -1,5 +1,7 @@
 import logging
 
+from typing_extensions import override
+
 import einops
 import flax.nnx as nnx
 import flax.nnx.bridge as nnx_bridge
