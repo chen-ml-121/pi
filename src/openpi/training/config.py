@@ -688,9 +688,9 @@ class FlexivTavlaDataConfig(DataConfigFactory):
         # 使用 Flexiv 的输入输出转换
         data_transforms = _transforms.Group(
             inputs=[
-                flexiv_policy.FlexivInputs(model_type=model_config.model_type)
+                tavla_policy.FlexivInputs(model_type=model_config.model_type)
             ],
-            outputs=[flexiv_policy.FlexivOutputs()],
+            outputs=[tavla_policy.FlexivOutputs()],
         )
         
         # Flexiv 双臂: 7 joints + 1 gripper per arm = 16 dims total
