@@ -19,8 +19,8 @@ from openpi.training.droid_rlds_dataset import DroidRldsDataset
 import openpi.transforms as _transforms
 
 def default_collate_override(batch):
-  dataloader._use_shared_memory = False
-  return dataloader.default_collate(batch)
+    dataloader._use_shared_memory = False
+    return dataloader.default_collate(batch)
 
 setattr(dataloader, 'default_collate', default_collate_override)
 
