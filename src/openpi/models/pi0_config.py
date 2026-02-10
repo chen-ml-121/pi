@@ -9,6 +9,7 @@ from typing_extensions import override
 from openpi.models import model as _model
 import openpi.models.gemma as _gemma
 from openpi.shared import array_typing as at
+from openpi.shared.effort_type import EffortType
 import openpi.shared.nnx_utils as nnx_utils
 
 if TYPE_CHECKING:
@@ -31,6 +32,11 @@ class Pi0Config(_model.BaseModelConfig):
     pi05: bool = False
     # This config option is not used directly by the model, but it is read by the ModelTransformFactory.
     discrete_state_input: bool = None  # type: ignore
+
+    # effort support
+    effort_type: EffortType = EffortType.NO
+    effort_dim: int = 12
+    effort_dim_in: int = 12
 
     def __post_init__(self):
         if self.max_token_len is None:
@@ -69,6 +75,7 @@ class Pi0Config(_model.BaseModelConfig):
                     "right_wrist_0_rgb": image_mask_spec,
                 },
                 state=jax.ShapeDtypeStruct([batch_size, self.action_dim], jnp.float32),
+                effort=jax.ShapeDtypeStruct([batch_size, self.effort_dim], jnp.float32),
                 tokenized_prompt=jax.ShapeDtypeStruct([batch_size, self.max_token_len], jnp.int32),
                 tokenized_prompt_mask=jax.ShapeDtypeStruct([batch_size, self.max_token_len], bool),
             )
