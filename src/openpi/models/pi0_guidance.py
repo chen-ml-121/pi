@@ -1,6 +1,5 @@
 import dataclasses
 import logging
-from typing import Tuple
 
 import einops
 import flax.nnx as nnx
@@ -18,14 +17,28 @@ import openpi.shared.nnx_utils as nnx_utils
 
 logger = logging.getLogger("openpi")
 
-# Type aliases for better readability
-Tokens = at.Float[at.Array, "b s emb"]
-Mask = at.Bool[at.Array, "b s"]
-ARMask = at.Bool[at.Array, " s"]
 
+def make_attn_mask(input_mask, mask_ar):
+    """Adapted from big_vision.
 
-def make_attn_mask(input_mask: Mask, mask_ar: ARMask) -> at.Bool[at.Array, "b s s"]:
-    """Create attention mask from input mask and autoregressive mask."""
+    Tokens can attend to valid inputs tokens which have a cumulative mask_ar
+    smaller or equal to theirs. This way `mask_ar` bool[?B, N] can be used to
+    setup several types of attention, for example:
+
+      [[1 1 1 1 1 1]]: pure causal attention.
+
+      [[0 0 0 1 1 1]]: prefix-lm attention. The first 3 tokens can attend between
+          themselves and the last 3 tokens have a causal attention. The first
+          entry could also be a 1 without changing behaviour.
+
+      [[1 0 1 0 1 0 0 1 0 0]]: causal attention between 4 blocks. Tokens of a
+          block can attend all previous blocks and all tokens on the same block.
+
+    Args:
+      input_mask: bool[B, N] true if its part of the input, false if padding.
+      mask_ar: bool[?B, N] mask that's true where previous tokens cannot depend on
+        it and false where it shares the same attention mask as the previous token.
+    """
     mask_ar = jnp.broadcast_to(mask_ar, input_mask.shape)
     cumsum = jnp.cumsum(mask_ar, axis=1)
     attn_mask = cumsum[:, None, :] <= cumsum[:, :, None]
@@ -35,41 +48,39 @@ def make_attn_mask(input_mask: Mask, mask_ar: ARMask) -> at.Bool[at.Array, "b s 
 
 @at.typecheck
 def posemb_sincos(
-    pos: at.Real[at.Array, " b"],
-    embedding_dim: int,
-    min_period: float = 4e-3,
-    max_period: float = 4.0,
+    pos: at.Real[at.Array, " b"], embedding_dim: int, min_period: float, max_period: float
 ) -> at.Float[at.Array, "b {embedding_dim}"]:
-    """Compute sine-cosine positional embeddings for scalar positions."""
+    """Computes sine-cosine positional embedding vectors for scalar positions."""
     if embedding_dim % 2 != 0:
         raise ValueError(f"embedding_dim ({embedding_dim}) must be divisible by 2")
 
     fraction = jnp.linspace(0.0, 1.0, embedding_dim // 2)
     period = min_period * (max_period / min_period) ** fraction
     sinusoid_input = jnp.einsum(
-        "i,j->ij", pos, 2 * jnp.pi / period,
+        "i,j->ij",
+        pos,
+        1.0 / period * 2 * jnp.pi,
         precision=jax.lax.Precision.HIGHEST,
     )
     return jnp.concatenate([jnp.sin(sinusoid_input), jnp.cos(sinusoid_input)], axis=-1)
 
 
 @dataclasses.dataclass(frozen=True)
-class Pi0_GuidanceConfig(_model.BaseModelConfig):
-    """Configuration for Pi0 Guidance model."""
-    
+class Pi0GuidanceConfig(_model.BaseModelConfig):
     dtype: str = "bfloat16"
     paligemma_variant: _gemma.Variant = "gemma_2b"
     action_expert_variant: _gemma.Variant = "gemma_300m"
-    
-    # Model-specific defaults
+
+    # Set the model specific defaults.
     action_dim: int = 32
     action_horizon: int = 50
     max_token_len: int = 48
-    
-    # Force input dimension
+
+    # Force guidance config
     force_dim: int = 6
-    
-    # LIMoE configuration
+    force_start_idx: int = 7  # Index in state where force data starts
+
+    # LIMoE config
     num_experts: int = 4
     num_top_k: int = 1
 
@@ -79,110 +90,74 @@ class Pi0_GuidanceConfig(_model.BaseModelConfig):
         return _model.ModelType.PI0
 
     @override
-    def create(self, rng: at.KeyArrayLike) -> "Pi0_Guidance":
-        return Pi0_Guidance(self, rngs=nnx.Rngs(rng))
+    def create(self, rng: at.KeyArrayLike) -> "Pi0Guidance":
+        return Pi0Guidance(self, rngs=nnx.Rngs(rng))
 
     @override
     def inputs_spec(self, *, batch_size: int = 1) -> tuple[_model.Observation, _model.Actions]:
         image_spec = jax.ShapeDtypeStruct([batch_size, *_model.IMAGE_RESOLUTION, 3], jnp.float32)
         image_mask_spec = jax.ShapeDtypeStruct([batch_size], jnp.bool_)
-        
-        camera_names = ["base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb"]
 
         with at.disable_typechecking():
             observation_spec = _model.Observation(
-                images={name: image_spec for name in camera_names},
-                image_masks={name: image_mask_spec for name in camera_names},
+                images={
+                    "base_0_rgb": image_spec,
+                    "left_wrist_0_rgb": image_spec,
+                    "right_wrist_0_rgb": image_spec,
+                },
+                image_masks={
+                    "base_0_rgb": image_mask_spec,
+                    "left_wrist_0_rgb": image_mask_spec,
+                    "right_wrist_0_rgb": image_mask_spec,
+                },
                 state=jax.ShapeDtypeStruct([batch_size, self.action_dim], jnp.float32),
                 tokenized_prompt=jax.ShapeDtypeStruct([batch_size, self.max_token_len], jnp.int32),
                 tokenized_prompt_mask=jax.ShapeDtypeStruct([batch_size, self.max_token_len], bool),
             )
-        action_spec = jax.ShapeDtypeStruct(
-            [batch_size, self.action_horizon, self.action_dim], jnp.float32
-        )
+        action_spec = jax.ShapeDtypeStruct([batch_size, self.action_horizon, self.action_dim], jnp.float32)
+
         return observation_spec, action_spec
 
     def get_freeze_filter(self) -> nnx.filterlib.Filter:
         """Returns the freeze filter based on the model config."""
-        gemma_filter = nnx_utils.PathRegex(".*llm.*")
-        action_expert_filter = nnx_utils.PathRegex(".*llm.*_1.*")
-        lora_filter = nnx_utils.PathRegex(".*lora.*")
-        
-        paligemma_has_lora = "lora" in self.paligemma_variant
-        action_expert_has_lora = "lora" in self.action_expert_variant
-        
-        if not (paligemma_has_lora or action_expert_has_lora):
-            return nnx.Nothing
-        
         filters = []
-        
-        if paligemma_has_lora:
-            filters.append(gemma_filter)
-            if not action_expert_has_lora:
-                filters.append(nnx.Not(action_expert_filter))
-        elif action_expert_has_lora:
-            filters.append(action_expert_filter)
-        
-        # Exclude LoRA params from freezing
-        filters.append(nnx.Not(lora_filter))
-        
+        has_lora = False
+        gemma_params_filter = nnx_utils.PathRegex(".*llm.*")
+        action_expert_params_filter = nnx_utils.PathRegex(".*llm.*_1.*")
+        if "lora" in self.paligemma_variant:
+            filters.append(
+                gemma_params_filter,
+            )
+            if "lora" not in self.action_expert_variant:
+                # If only freeze gemma params, exclude action expert params.
+                filters.append(
+                    nnx.Not(action_expert_params_filter),
+                )
+            has_lora = True
+        elif "lora" in self.action_expert_variant:
+            filters.append(
+                action_expert_params_filter,
+            )
+            has_lora = True
+
+        if has_lora:
+            # If any lora is used, exclude all lora params.
+            filters.append(
+                nnx.Not(nnx_utils.PathRegex(".*lora.*")),
+            )
+        if not filters:
+            return nnx.Nothing
         return nnx.All(*filters)
 
 
-class Pi0_Guidance(_model.BaseModel):
-    """Pi0 Guidance model with LIMoE integration."""
-    
-    # Indices for force extraction from state
-    FORCE_START_IDX = 7
-    FORCE_END_IDX = 13
-    
-    def __init__(self, config: Pi0_GuidanceConfig, rngs: nnx.Rngs):
+class Pi0Guidance(_model.BaseModel):
+    def __init__(self, config: Pi0GuidanceConfig, rngs: nnx.Rngs):
         super().__init__(config.action_dim, config.action_horizon, config.max_token_len)
-        
         self._config = config
         paligemma_config = _gemma.get_config(config.paligemma_variant)
         action_expert_config = _gemma.get_config(config.action_expert_variant)
-        
-        # Initialize PaliGemma components
-        self.PaliGemma = self._init_paligemma(
-            config, paligemma_config, action_expert_config, rngs
-        )
-        
-        # Projection layers
-        self.state_proj = nnx.Linear(
-            config.action_dim, action_expert_config.width, rngs=rngs
-        )
-        self.action_in_proj = nnx.Linear(
-            config.action_dim, action_expert_config.width, rngs=rngs
-        )
-        self.action_out_proj = nnx.Linear(
-            action_expert_config.width, config.action_dim, rngs=rngs
-        )
-        
-        # Action-time MLP
-        self.action_time_mlp_in = nnx.Linear(
-            2 * action_expert_config.width, action_expert_config.width, rngs=rngs
-        )
-        self.action_time_mlp_out = nnx.Linear(
-            action_expert_config.width, action_expert_config.width, rngs=rngs
-        )
-        
-        # Force projection
-        self.force_in_proj = nnx.Linear(
-            config.force_dim, paligemma_config.width, rngs=rngs
-        )
-        
-        # LIMoE block
-        self.limoe = self._init_limoe(config, paligemma_config, action_expert_config, rngs)
-    
-    def _init_paligemma(
-        self,
-        config: Pi0_GuidanceConfig,
-        paligemma_config,
-        action_expert_config,
-        rngs: nnx.Rngs,
-    ) -> nnx.Dict:
-        """Initialize PaliGemma LLM and image encoder."""
+
+        # TODO: rewrite gemma in NNX. For now, use bridge.
         llm = nnx_bridge.ToNNX(
             _gemma.Module(
                 configs=[paligemma_config, action_expert_config],
@@ -190,7 +165,6 @@ class Pi0_Guidance(_model.BaseModel):
             )
         )
         llm.lazy_init(rngs=rngs, method="init")
-        
         img = nnx_bridge.ToNNX(
             _siglip.Module(
                 num_classes=paligemma_config.width,
@@ -200,20 +174,20 @@ class Pi0_Guidance(_model.BaseModel):
                 dtype_mm=config.dtype,
             )
         )
-        img.lazy_init(
-            next(iter(config.fake_obs().images.values())), train=False, rngs=rngs
-        )
-        
-        return nnx.Dict(llm=llm, img=img)
-    
-    def _init_limoe(
-        self,
-        config: Pi0_GuidanceConfig,
-        paligemma_config,
-        action_expert_config,
-        rngs: nnx.Rngs,
-    ) -> nnx_bridge.ToNNX:
-        """Initialize LIMoE block."""
+        img.lazy_init(next(iter(config.fake_obs().images.values())), train=False, rngs=rngs)
+        self.PaliGemma = nnx.Dict(llm=llm, img=img)
+
+        # Original Pi0 projection layers
+        self.state_proj = nnx.Linear(config.action_dim, action_expert_config.width, rngs=rngs)
+        self.action_in_proj = nnx.Linear(config.action_dim, action_expert_config.width, rngs=rngs)
+        self.action_time_mlp_in = nnx.Linear(2 * action_expert_config.width, action_expert_config.width, rngs=rngs)
+        self.action_time_mlp_out = nnx.Linear(action_expert_config.width, action_expert_config.width, rngs=rngs)
+        self.action_out_proj = nnx.Linear(action_expert_config.width, config.action_dim, rngs=rngs)
+
+        # Force guidance layers
+        self.force_in_proj = nnx.Linear(config.force_dim, paligemma_config.width, rngs=rngs)
+
+        # LIMoE block for force-guided attention
         limoe = nnx_bridge.ToNNX(
             _limoe.LIMoEBlock(
                 mlp_dim=paligemma_config.width,
@@ -223,136 +197,118 @@ class Pi0_Guidance(_model.BaseModel):
                 out_dim=action_expert_config.width,
             )
         )
-        # Initialize with dummy input
         dummy_input = jnp.zeros((32, 200, paligemma_config.width))
         limoe.lazy_init(dummy_input, True, rngs=rngs)
-        return limoe
+        self.limoe = limoe
 
     @at.typecheck
     def embed_prefix(
         self, obs: _model.Observation
-    ) -> Tuple[Tokens, Mask, ARMask]:
-        """Embed prefix tokens (images and language)."""
-        tokens_list = []
-        mask_list = []
-        ar_mask_list = []
-        
-        # Embed images
-        for name, image in obs.images.items():
-            image_tokens, _ = self.PaliGemma.img(image, train=False)
-            tokens_list.append(image_tokens)
-            mask_list.append(
-                einops.repeat(obs.image_masks[name], "b -> b s", s=image_tokens.shape[1])
+    ) -> tuple[at.Float[at.Array, "b s emb"], at.Bool[at.Array, "b s"], at.Bool[at.Array, " s"]]:
+        input_mask = []
+        ar_mask = []
+        tokens = []
+        # embed images
+        for name in obs.images:
+            image_tokens, _ = self.PaliGemma.img(obs.images[name], train=False)
+
+            tokens.append(image_tokens)
+            input_mask.append(
+                einops.repeat(
+                    obs.image_masks[name],
+                    "b -> b s",
+                    s=image_tokens.shape[1],
+                )
             )
-            ar_mask_list.extend([False] * image_tokens.shape[1])
-        
-        # Embed language tokens
+            # image tokens attend to each other
+            ar_mask += [False] * image_tokens.shape[1]
+
+        # add language (aka tokenized inputs)
         if obs.tokenized_prompt is not None:
-            lang_tokens = self.PaliGemma.llm(obs.tokenized_prompt, method="embed")
-            tokens_list.append(lang_tokens)
-            mask_list.append(obs.tokenized_prompt_mask)
-            ar_mask_list.extend([False] * lang_tokens.shape[1])
-        
-        return (
-            jnp.concatenate(tokens_list, axis=1),
-            jnp.concatenate(mask_list, axis=1),
-            jnp.array(ar_mask_list),
-        )
+            tokenized_inputs = self.PaliGemma.llm(obs.tokenized_prompt, method="embed")
+            tokens.append(tokenized_inputs)
+            input_mask.append(obs.tokenized_prompt_mask)
+            # full attention between image and language inputs
+            ar_mask += [False] * tokenized_inputs.shape[1]
+        tokens = jnp.concatenate(tokens, axis=1)
+        input_mask = jnp.concatenate(input_mask, axis=1)
+        ar_mask = jnp.array(ar_mask)
+        return tokens, input_mask, ar_mask
 
     @at.typecheck
     def embed_suffix(
-        self,
-        obs: _model.Observation,
-        noisy_actions: _model.Actions,
-        timestep: at.Float[at.Array, " b"],
-    ) -> Tuple[Tokens, Mask, ARMask, at.Float[at.Array, "b 1 emb"]]:
-        """Embed suffix tokens (state and action-time)."""
-        batch_size = obs.state.shape[0]
-        
-        # State token
+        self, obs: _model.Observation, noisy_actions: _model.Actions, timestep: at.Float[at.Array, " b"]
+    ) -> tuple[
+        at.Float[at.Array, "b s emb"],
+        at.Bool[at.Array, "b s"],
+        at.Bool[at.Array, " s"],
+        at.Float[at.Array, "b 1 emb"],
+    ]:
+        input_mask = []
+        ar_mask = []
+        tokens = []
+        # add a single state token
         state_token = self.state_proj(obs.state)[:, None, :]
-        
-        # Action-time tokens
-        action_time_tokens = self._compute_action_time_tokens(noisy_actions, timestep)
-        
-        # Concatenate tokens
-        tokens = jnp.concatenate([state_token, action_time_tokens], axis=1)
-        
-        # Build masks
-        input_mask = jnp.ones((batch_size, 1 + self.action_horizon), dtype=jnp.bool_)
-        ar_mask = jnp.array([True] + [True] + [False] * (self.action_horizon - 1))
-        
-        # Force tokens for LIMoE
-        force = obs.state[:, self.FORCE_START_IDX:self.FORCE_END_IDX]
-        force_tokens = self.force_in_proj(force)[:, None, :]
-        
-        return tokens, input_mask, ar_mask, force_tokens
-    
-    def _compute_action_time_tokens(
-        self,
-        noisy_actions: _model.Actions,
-        timestep: at.Float[at.Array, " b"],
-    ) -> at.Float[at.Array, "b ah emb"]:
-        """Compute action-time embeddings."""
-        time_emb = posemb_sincos(timestep, self.action_in_proj.out_features)
-        time_tokens = einops.repeat(time_emb, "b emb -> b s emb", s=self.action_horizon)
-        
+        tokens.append(state_token)
+        input_mask.append(jnp.ones((obs.state.shape[0], 1), dtype=jnp.bool_))
+        # image/language inputs do not attend to state or actions
+        ar_mask += [True]
+
+        # embed timestep using sine-cosine positional encoding with sensitivity in the range [0, 1]
+        time_emb = posemb_sincos(timestep, self.action_in_proj.out_features, min_period=4e-3, max_period=4.0)
+        # mix timestep + action information using an MLP
         action_tokens = self.action_in_proj(noisy_actions)
-        
-        combined = jnp.concatenate([action_tokens, time_tokens], axis=-1)
-        output = self.action_time_mlp_in(combined)
-        output = nnx.swish(output)
-        output = self.action_time_mlp_out(output)
-        
-        return output
+        time_tokens = einops.repeat(time_emb, "b emb -> b s emb", s=self.action_horizon)
+        action_time_tokens = jnp.concatenate([action_tokens, time_tokens], axis=-1)
+        action_time_tokens = self.action_time_mlp_in(action_time_tokens)
+        action_time_tokens = nnx.swish(action_time_tokens)
+        action_time_tokens = self.action_time_mlp_out(action_time_tokens)
+        tokens.append(action_time_tokens)
+        input_mask.append(jnp.ones(action_time_tokens.shape[:2], dtype=jnp.bool_))
+        # image/language/state inputs do not attend to action tokens
+        ar_mask += [True] + ([False] * (self.action_horizon - 1))
+        tokens = jnp.concatenate(tokens, axis=1)
+        input_mask = jnp.concatenate(input_mask, axis=1)
+        ar_mask = jnp.array(ar_mask)
+
+        # extract force tokens for LIMoE
+        force_start = self._config.force_start_idx
+        force_end = force_start + self._config.force_dim
+        force_tokens = self.force_in_proj(obs.state[:, force_start:force_end])[:, None, :]
+
+        return tokens, input_mask, ar_mask, force_tokens
 
     @override
     def compute_loss(
-        self,
-        rng: at.KeyArrayLike,
-        observation: _model.Observation,
-        actions: _model.Actions,
-        *,
-        train: bool = False,
+        self, rng: at.KeyArrayLike, observation: _model.Observation, actions: _model.Actions, *, train: bool = False
     ) -> at.Float[at.Array, "*b ah"]:
-        """Compute flow matching loss."""
         preprocess_rng, noise_rng, time_rng = jax.random.split(rng, 3)
         observation = _model.preprocess_observation(preprocess_rng, observation, train=train)
 
-        # Sample noise and time
         batch_shape = actions.shape[:-2]
         noise = jax.random.normal(noise_rng, actions.shape)
         time = jax.random.beta(time_rng, 1.5, 1, batch_shape) * 0.999 + 0.001
-        
-        # Interpolate between actions and noise
         time_expanded = time[..., None, None]
         x_t = time_expanded * noise + (1 - time_expanded) * actions
         u_t = noise - actions
 
-        # Embed prefix and suffix
+        # one big forward pass of prefix + suffix at once
         prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
-        suffix_tokens, suffix_mask, suffix_ar_mask, force_tokens = self.embed_suffix(
-            observation, x_t, time
-        )
-        
-        # Forward pass
+        suffix_tokens, suffix_mask, suffix_ar_mask, force_tokens = self.embed_suffix(observation, x_t, time)
         input_mask = jnp.concatenate([prefix_mask, suffix_mask], axis=1)
         ar_mask = jnp.concatenate([prefix_ar_mask, suffix_ar_mask], axis=0)
         attn_mask = make_attn_mask(input_mask, ar_mask)
         positions = jnp.cumsum(input_mask, axis=1) - 1
-        
         (prefix_out, suffix_out), _ = self.PaliGemma.llm(
             [prefix_tokens, suffix_tokens], mask=attn_mask, positions=positions
         )
 
-        # LIMoE processing: use full prefix_out
+        # LIMoE processing with force guidance
         limoe_input = jnp.concatenate([prefix_out, force_tokens], axis=1)
         limoe_out = self.limoe(limoe_input)
 
-        # Compute velocity prediction
-        v_t = self.action_out_proj(
-            limoe_out[0][:, -self.action_horizon:] + suffix_out[:, -self.action_horizon:]
-        )
+        # combine LIMoE output with suffix output for action prediction
+        v_t = self.action_out_proj(limoe_out[0][:, -self.action_horizon:] + suffix_out[:, -self.action_horizon:])
 
         return jnp.mean(jnp.square(v_t - u_t), axis=-1)
 
@@ -364,65 +320,60 @@ class Pi0_Guidance(_model.BaseModel):
         *,
         num_steps: int | at.Int[at.Array, ""] = 10,
     ) -> _model.Actions:
-        """Sample actions using flow matching ODE integration."""
         observation = _model.preprocess_observation(None, observation, train=False)
-        
-        batch_size = observation.state.shape[0]
+        # note that we use the convention more common in diffusion literature, where t=1 is noise and t=0 is the target
+        # distribution. yes, this is the opposite of the pi0 paper, and I'm sorry.
         dt = -1.0 / num_steps
-        
-        # Initialize with noise
+        batch_size = observation.state.shape[0]
         noise = jax.random.normal(rng, (batch_size, self.action_horizon, self.action_dim))
 
-        # Cache prefix computation
+        # first fill KV cache with a forward pass of the prefix
         prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
         prefix_attn_mask = make_attn_mask(prefix_mask, prefix_ar_mask)
-        prefix_positions = jnp.cumsum(prefix_mask, axis=1) - 1
-        
+        positions = jnp.cumsum(prefix_mask, axis=1) - 1
         (prefix_out_cached, _), kv_cache = self.PaliGemma.llm(
-            [prefix_tokens, None], mask=prefix_attn_mask, positions=prefix_positions
+            [prefix_tokens, None], mask=prefix_attn_mask, positions=positions
         )
-        
-        # Record prefix sequence length for later use
-        prefix_seq_len = prefix_tokens.shape[1]
-        prefix_len_per_batch = jnp.sum(prefix_mask, axis=-1)[:, None]
 
         def step(carry):
             x_t, time = carry
-            
-            # Embed suffix
             suffix_tokens, suffix_mask, suffix_ar_mask, force_tokens = self.embed_suffix(
                 observation, x_t, jnp.broadcast_to(time, batch_size)
             )
-            
-            # Build attention mask for suffix attending to prefix + suffix
+            # `suffix_attn_mask` is shape (b, suffix_len, suffix_len) indicating how the suffix tokens can attend to each
+            # other
             suffix_attn_mask = make_attn_mask(suffix_mask, suffix_ar_mask)
-            prefix_attn = einops.repeat(prefix_mask, "b p -> b s p", s=suffix_tokens.shape[1])
-            full_attn_mask = jnp.concatenate([prefix_attn, suffix_attn_mask], axis=-1)
-            
-            # Compute positions
-            positions = prefix_len_per_batch + jnp.cumsum(suffix_mask, axis=-1) - 1
-
-            # Forward through LLM
-            (_, suffix_out), _ = self.PaliGemma.llm(
-                [None, suffix_tokens],
-                mask=full_attn_mask,
-                positions=positions,
-                kv_cache=kv_cache,
+            # `prefix_attn_mask` is shape (b, suffix_len, prefix_len) indicating how the suffix tokens can attend to the
+            # prefix tokens
+            prefix_attn_mask = einops.repeat(prefix_mask, "b p -> b s p", s=suffix_tokens.shape[1])
+            # `combined_mask` is shape (b, suffix_len, prefix_len + suffix_len) indicating how the suffix tokens (which
+            # generate the queries) can attend to the full prefix + suffix sequence (which generates the keys and values)
+            full_attn_mask = jnp.concatenate([prefix_attn_mask, suffix_attn_mask], axis=-1)
+            assert full_attn_mask.shape == (
+                batch_size,
+                suffix_tokens.shape[1],
+                prefix_tokens.shape[1] + suffix_tokens.shape[1],
             )
+            # `positions` is shape (b, suffix_len) indicating the positions of the suffix tokens
+            positions = jnp.sum(prefix_mask, axis=-1)[:, None] + jnp.cumsum(suffix_mask, axis=-1) - 1
 
-            # LIMoE processing: use full cached prefix output
+            (prefix_out, suffix_out), _ = self.PaliGemma.llm(
+                [None, suffix_tokens], mask=full_attn_mask, positions=positions, kv_cache=kv_cache
+            )
+            assert prefix_out is None
+
+            # LIMoE processing with cached prefix output and force tokens
             limoe_input = jnp.concatenate([prefix_out_cached, force_tokens], axis=1)
             limoe_out = self.limoe(limoe_input)
 
-            # Compute velocity and update
-            v_t = self.action_out_proj(
-                limoe_out[0][:, -self.action_horizon:] + suffix_out[:, -self.action_horizon:]
-            )
-            
+            # combine LIMoE output with suffix output for action prediction
+            v_t = self.action_out_proj(limoe_out[0][:, -self.action_horizon:] + suffix_out[:, -self.action_horizon:])
+
             return x_t + dt * v_t, time + dt
 
         def cond(carry):
-            _, time = carry
+            x_t, time = carry
+            # robust to floating-point error
             return time >= -dt / 2
 
         x_0, _ = jax.lax.while_loop(cond, step, (noise, 1.0))
