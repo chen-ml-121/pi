@@ -31,7 +31,6 @@ def _parse_image(image) -> np.ndarray:
 class FlexivInputs(transforms.DataTransformFn):
     """
     This class is used to convert inputs to the model to the expected format. It is used for both training and inference.
-
     For your own dataset, you can copy this class and modify the keys based on the comments below to pipe
     the correct elements of your dataset into the model.
     """
@@ -84,13 +83,11 @@ class FlexivInputs(transforms.DataTransformFn):
 
         return inputs
 
-
 @dataclasses.dataclass(frozen=True)
 class FlexivOutputs(transforms.DataTransformFn):
     """
     This class is used to convert outputs from the model back the the dataset specific format. It is
     used for inference only.
-
     For your own dataset, you can copy this class and modify the action dimension based on the comments below.
     """
 

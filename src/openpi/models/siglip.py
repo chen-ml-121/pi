@@ -13,6 +13,7 @@
 # limitations under the License.
 
 """A refactored and simplified ViT adoptation for Pi, taken from big_vision."""
+import pdb
 
 from collections.abc import Sequence
 
@@ -238,6 +239,7 @@ class _Module(nn.Module):
         # Kevin edit: now cast back to dtype_mm (potentially half precision)
         x = x.astype(self.dtype_mm)
 
+        # pdb.set_trace()
         x, out["encoder"] = Encoder(
             depth=self.depth,
             mlp_dim=self.mlp_dim,
