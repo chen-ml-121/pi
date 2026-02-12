@@ -7,6 +7,9 @@ from openpi import transforms
 from openpi.models import model as _model
 
 
+FLEXIV_GRIPPER_MAX = 0.085
+
+
 def make_flexiv_example() -> dict:
     """Creates a random input example for the flexiv policy."""
     return {
@@ -71,14 +74,10 @@ class FlexivInputs(transforms.DataTransformFn):
             },
         }
 
-        # Pad actions to the model action dimension. Keep this for your own dataset.
-        # Actions are only available during training.
-        if "actions" in data:
-            inputs["actions"] = data["actions"]
+        actions = np.asarray(data["actions"]).copy()
+        actions[:, [7, 15]] /= FLEXIV_GRIPPER_MAX
+        inputs["actions"] = actions
 
-        # Pass the prompt (aka language instruction) to the model.
-        # Keep this for your own dataset (but modify the key if the instruction is not
-        # stored in "prompt"; the output dict always needs to have the key "prompt").
         if "prompt" in data:
             inputs["prompt"] = data["prompt"]
 
@@ -95,8 +94,10 @@ class FlexivOutputs(transforms.DataTransformFn):
     """
 
     def __call__(self, data: dict) -> dict:
-        # Only return the first N actions -- since we padded actions above to fit the model action
-        # dimension, we need to now parse out the correct number of actions in the return dict.
-        # For flexiv, we only return the first 7 actions (since the rest is padding).
-        # For your own dataset, replace `7` with the action dimension of your dataset.
-        return {"actions": np.asarray(data["actions"][:, :16])}
+        actions = np.asarray(data["actions"][:, :16]).copy()
+
+        # 反归一化夹爪
+        actions[:, 7] = actions[:, 7] * FLEXIV_GRIPPER_MAX
+        actions[:, 15] = actions[:, 15] * FLEXIV_GRIPPER_MAX
+
+        return {"actions": actions}

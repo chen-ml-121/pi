@@ -864,11 +864,11 @@ _CONFIGS = [
         name="pi05_flexiv_multitask",
         model=pi0_config.Pi0Config(pi05=True),
         data=FlexivDataConfig(
-            repo_id="merged_data_0107_v3.0",
+            repo_id="flexiv_v2.1_cr_all_merged",
             base_config=DataConfig(prompt_from_task=True),
             assets=AssetsConfig(
                 assets_dir=HF_LEROBOT_HOME,
-                asset_id="merged_data_0107_v3.0/meta",
+                asset_id="flexiv_v2.1_all_merged/meta",
             ),
         ),
         lr_schedule=_optimizer.CosineDecaySchedule(

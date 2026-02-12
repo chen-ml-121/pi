@@ -24,7 +24,10 @@ import functools
 import logging
 import platform
 import os
+import sys
+import time
 from typing import Any
+from pathlib import Path
 
 import etils.epath as epath
 import flax.nnx as nnx
@@ -35,6 +38,7 @@ import jax.experimental
 import jax.numpy as jnp
 import numpy as np
 import optax
+import orbax.checkpoint as ocp
 import tqdm_loggable.auto as tqdm
 import wandb
 
@@ -51,17 +55,58 @@ import openpi.training.weight_loaders as _weight_loaders
 
 
 def maybe_initialize_distributed() -> bool:
+    """Initialize JAX distributed. Must be called before any JAX device operations."""
     coordinator = os.environ.get("JAX_COORDINATOR_ADDRESS")
     process_count = int(os.environ.get("JAX_PROCESS_COUNT", "1"))
     process_index = int(os.environ.get("JAX_PROCESS_INDEX", "0"))
+    
+    logging.info(f"[Distributed] coordinator={coordinator}, count={process_count}, index={process_index}")
+    sys.stdout.flush()
+    
     if process_count > 1 and coordinator:
         jax.distributed.initialize(
             coordinator_address=coordinator,
             num_processes=process_count,
             process_id=process_index,
         )
+        logging.info(f"[Distributed] Initialized: process {jax.process_index()}/{jax.process_count()}")
+        sys.stdout.flush()
         return True
     return False
+
+
+def is_main_process() -> bool:
+    """Check if current process is the main process (process 0)."""
+    return jax.process_index() == 0
+
+
+def wait_for_file(filepath, timeout: int = 600, poll_interval: float = 1.0):
+    """等待文件出现"""
+    filepath = Path(filepath)
+    start = time.time()
+    logging.info(f"Waiting for file: {filepath}")
+    while not filepath.exists():
+        if time.time() - start > timeout:
+            raise TimeoutError(f"Timeout waiting for {filepath}")
+        time.sleep(poll_interval)
+    logging.info(f"File found: {filepath}")
+
+
+def signal_ready(filepath):
+    """创建信号文件"""
+    filepath = Path(filepath)
+    filepath.write_text("ready")
+    logging.info(f"Signal created: {filepath}")
+
+
+def cleanup_signal(filepath):
+    """清理信号文件"""
+    filepath = Path(filepath)
+    if filepath.exists():
+        try:
+            filepath.unlink()
+        except Exception:
+            pass
 
 
 def init_logging():
@@ -71,6 +116,9 @@ def init_logging():
     class CustomFormatter(logging.Formatter):
         def format(self, record):
             record.levelname = level_mapping.get(record.levelname, record.levelname)
+            # 添加进程标识
+            process_id = jax.process_index() if jax.process_count() > 1 else 0
+            record.msg = f"[P{process_id}] {record.msg}"
             return super().format(record)
 
     formatter = CustomFormatter(
@@ -89,6 +137,7 @@ def init_logging():
 
 
 def init_wandb(config: _config.TrainConfig, *, resuming: bool, log_code: bool = False, enabled: bool = True):
+    """Initialize wandb. Only main process should call this with enabled=True."""
     if not enabled:
         wandb.init(mode="disabled")
         return
@@ -233,12 +282,16 @@ def train_step(
 
 
 def main(config: _config.TrainConfig):
+    # ========== 1. 最先初始化分布式（在任何 JAX 操作之前）==========
+    distributed_initialized = maybe_initialize_distributed()
+    is_main = is_main_process()
+    
+    # ========== 2. 初始化日志（分布式初始化之后）==========
     init_logging()
     logging.info(f"Running on: {platform.node()}")
-
-    # Initialize multi-host distributed if environment variables are set
-    distributed_initialized = maybe_initialize_distributed()
-    is_main = jax.process_index() == 0
+    logging.info(f"Process {jax.process_index()}/{jax.process_count()}, is_main={is_main}")
+    logging.info(f"Local devices: {jax.local_devices()}")
+    logging.info(f"All devices: {jax.devices()}")
 
     if config.batch_size % jax.device_count() != 0:
         raise ValueError(
@@ -254,32 +307,71 @@ def main(config: _config.TrainConfig):
     data_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(sharding.DATA_AXIS))
     replicated_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
 
+    # ========== 3. Checkpoint 目录初始化 ==========
+    # 信号文件放在共享目录
+    signal_dir = Path("/robby/share/robbyvla/zhihuan/tmp")
+    signal_dir.mkdir(parents=True, exist_ok=True)
+
+    data_ready_signal = signal_dir / f".data_ready_{config.exp_name}"
+
+    logging.info(f"Signal dir: {signal_dir}")
+
+    # 所有节点都执行 checkpoint 初始化
     checkpoint_manager, resuming = _checkpoints.initialize_checkpoint_dir(
         config.checkpoint_dir,
         keep_period=config.keep_period,
-        overwrite=config.overwrite,
-        resume=config.resume,
+        overwrite=config.overwrite if is_main else False,
+        resume=True if not is_main else config.resume,  # 非主节点总是 resume
     )
+    logging.info(f"Checkpoint directory initialized, resuming={resuming}")
+
+    # ========== 4. Wandb 初始化（只有主节点）==========
     init_wandb(config, resuming=resuming, enabled=(config.wandb_enabled and is_main))
 
-    data_loader = _data_loader.create_data_loader(
-        config,
-        sharding=data_sharding,
-        shuffle=True,
-    )
+    # ========== 5. 数据加载 ==========
+    if is_main:
+        cleanup_signal(data_ready_signal)
+
+    logging.info("Creating data loader...")
+
+    if is_main:
+        logging.info("Main process: Loading dataset (may create cache)...")
+        data_loader = _data_loader.create_data_loader(
+            config,
+            sharding=data_sharding,
+            shuffle=True,
+        )
+        logging.info("Main process: Dataset loaded successfully")
+        signal_ready(data_ready_signal)
+    else:
+        logging.info("Worker process: Waiting for main process to prepare dataset cache...")
+        wait_for_file(data_ready_signal)
+        logging.info("Worker process: Loading dataset from cache...")
+        data_loader = _data_loader.create_data_loader(
+            config,
+            sharding=data_sharding,
+            shuffle=True,
+        )
+        logging.info("Worker process: Dataset loaded successfully")
+
+    # 创建迭代器并获取第一个 batch
     data_iter = iter(data_loader)
     batch = next(data_iter)
     logging.info(f"Initialized data loader:\n{training_utils.array_tree_to_info(batch)}")
 
-    # Note: Wandb image logging is disabled in multi-node setup to avoid potential hanging issues
-    # caused by concurrent access to sharded arrays across processes.
+    jax.experimental.multihost_utils.sync_global_devices("all_datasets_loaded")
 
+    # ========== 6. 模型初始化（所有节点同时执行）==========
+    logging.info("Initializing train state...")
     train_state, train_state_sharding = init_train_state(config, init_rng, mesh, resume=resuming)
     jax.block_until_ready(train_state)
     logging.info(f"Initialized train state:\n{training_utils.array_tree_to_info(train_state.params)}")
 
     if resuming:
         train_state = _checkpoints.restore_state(checkpoint_manager, train_state, data_loader)
+
+    # 同步：确保所有节点都完成模型初始化
+    jax.experimental.multihost_utils.sync_global_devices("model_initialized")
 
     ptrain_step = jax.jit(
         functools.partial(train_step, config),
@@ -288,8 +380,10 @@ def main(config: _config.TrainConfig):
         donate_argnums=(1,),
     )
 
+    # ========== 7. 训练循环 ==========
     start_step = int(train_state.step)
     step_iter = range(start_step, config.num_train_steps)
+    
     pbar = (
         tqdm.tqdm(
             step_iter,
@@ -305,11 +399,13 @@ def main(config: _config.TrainConfig):
     for step in step_iter:
         with sharding.set_mesh(mesh):
             train_state, info = ptrain_step(train_rng, train_state, batch)
+        
         if is_main and pbar is not None:
             pbar.update(1)
+        
         infos.append(info)
+        
         if step % config.log_interval == 0:
-            # print("log!")
             stacked_infos = common_utils.stack_forest(infos)
             reduced_info = jax.device_get(jax.tree.map(jnp.mean, stacked_infos))
             if is_main:
@@ -321,18 +417,33 @@ def main(config: _config.TrainConfig):
                 if config.wandb_enabled:
                     wandb.log(reduced_info, step=step)
             infos = []
+        
+        # 获取下一个 batch
         batch = next(data_iter)
+        
+        # Checkpoint 保存
         if ((step % config.save_interval == 0 and step > start_step) or step == config.num_train_steps - 1):
+            logging.info(f"Saving checkpoint at step {step}...")
             _checkpoints.save_state(checkpoint_manager, train_state, data_loader, step)
 
+    # ========== 8. 清理 ==========
     if is_main:
         if pbar is not None:
             pbar.close()
-        logging.info("Waiting for checkpoint manager to finish")
+        logging.info("Waiting for checkpoint manager to finish...")
         checkpoint_manager.wait_until_finished()
+        
+        # 清理信号文件
+        cleanup_signal(data_ready_signal)
 
+    # 最终同步
+    jax.experimental.multihost_utils.sync_global_devices("training_complete")
+    
     if distributed_initialized:
+        logging.info("Shutting down distributed...")
         jax.distributed.shutdown()
+    
+    logging.info("Training finished!")
 
 
 if __name__ == "__main__":
