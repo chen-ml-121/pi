@@ -422,9 +422,12 @@ def main(config: _config.TrainConfig):
         batch = next(data_iter)
         
         # Checkpoint 保存
-        if ((step % config.save_interval == 0 and step > start_step) or step == config.num_train_steps - 1):
+        if is_main and ((step % config.save_interval == 0 and step > start_step) or step == config.num_train_steps - 1):
             logging.info(f"Saving checkpoint at step {step}...")
             _checkpoints.save_state(checkpoint_manager, train_state, data_loader, step)
+
+        # 非主节点需要等待
+        jax.experimental.multihost_utils.sync_global_devices(f"checkpoint_step_{step}")
 
     # ========== 8. 清理 ==========
     if is_main:
