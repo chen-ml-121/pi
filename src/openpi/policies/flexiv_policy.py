@@ -74,9 +74,10 @@ class FlexivInputs(transforms.DataTransformFn):
             },
         }
 
-        actions = np.asarray(data["actions"]).copy()
-        actions[:, [7, 15]] /= FLEXIV_GRIPPER_MAX
-        inputs["actions"] = actions
+        if "actions" in data:
+            actions = np.asarray(data["actions"]).copy()
+            actions[:, [7, 15]] /= FLEXIV_GRIPPER_MAX
+            inputs["actions"] = actions
 
         if "prompt" in data:
             inputs["prompt"] = data["prompt"]

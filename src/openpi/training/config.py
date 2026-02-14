@@ -842,7 +842,7 @@ _CONFIGS = [
             base_config=DataConfig(prompt_from_task=True),
             assets=AssetsConfig(
                 assets_dir=HF_LEROBOT_HOME,
-                asset_id="flexiv/power_strip_switch/meta",
+                asset_id="flexiv_v2.1_all_merged/meta",
             ),
         ),
         lr_schedule=_optimizer.CosineDecaySchedule(
