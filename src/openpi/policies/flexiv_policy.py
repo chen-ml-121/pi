@@ -7,9 +7,6 @@ from openpi import transforms
 from openpi.models import model as _model
 
 
-FLEXIV_GRIPPER_MAX = 0.085
-
-
 def make_flexiv_example() -> dict:
     """Creates a random input example for the flexiv policy."""
     return {
@@ -75,9 +72,7 @@ class FlexivInputs(transforms.DataTransformFn):
         }
 
         if "actions" in data:
-            actions = np.asarray(data["actions"]).copy()
-            actions[:, [7, 15]] /= FLEXIV_GRIPPER_MAX
-            inputs["actions"] = actions
+            inputs["actions"] = data["actions"]
 
         if "prompt" in data:
             inputs["prompt"] = data["prompt"]
@@ -95,10 +90,4 @@ class FlexivOutputs(transforms.DataTransformFn):
     """
 
     def __call__(self, data: dict) -> dict:
-        actions = np.asarray(data["actions"][:, :16]).copy()
-
-        # 反归一化夹爪
-        actions[:, 7] = actions[:, 7] * FLEXIV_GRIPPER_MAX
-        actions[:, 15] = actions[:, 15] * FLEXIV_GRIPPER_MAX
-
-        return {"actions": actions}
+        return {"actions": np.asarray(data["actions"][:, :16])}
