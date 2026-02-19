@@ -74,7 +74,11 @@ class Pi0_GuidanceConfig(_model.BaseModelConfig):
     # Set the model specific defaults.
     action_dim: int = 32
     action_horizon: int = 50
-    max_token_len: int = 48
+    max_token_len: int = None  # type: ignore
+    # Keep Pi0/Pi05 behavior aligned with tokenizer conventions.
+    pi05: bool = False
+    # Not used directly in the model, but consumed by model transforms.
+    discrete_state_input: bool = None  # type: ignore
 
     # Force guidance config
     force_dim: int = 12
@@ -83,9 +87,17 @@ class Pi0_GuidanceConfig(_model.BaseModelConfig):
     num_experts: int = 4
     num_top_k: int = 1
 
+    def __post_init__(self):
+        if self.max_token_len is None:
+            object.__setattr__(self, "max_token_len", 200 if self.pi05 else 48)
+        if self.discrete_state_input is None:
+            object.__setattr__(self, "discrete_state_input", self.pi05)
+
     @property
     @override
     def model_type(self) -> _model.ModelType:
+        if self.pi05:
+            return _model.ModelType.PI05
         return _model.ModelType.PI0
 
     @override
@@ -154,6 +166,7 @@ class Pi0_Guidance(_model.BaseModel):
     def __init__(self, config: Pi0_GuidanceConfig, rngs: nnx.Rngs):
         super().__init__(config.action_dim, config.action_horizon, config.max_token_len)
         self._config = config
+        self.pi05 = config.pi05
         paligemma_config = _gemma.get_config(config.paligemma_variant)
         action_expert_config = _gemma.get_config(config.action_expert_variant)
 
@@ -178,10 +191,16 @@ class Pi0_Guidance(_model.BaseModel):
         self.PaliGemma = nnx.Dict(llm=llm, img=img)
 
         # Original Pi0 projection layers
-        self.state_proj = nnx.Linear(config.action_dim, action_expert_config.width, rngs=rngs)
         self.action_in_proj = nnx.Linear(config.action_dim, action_expert_config.width, rngs=rngs)
-        self.action_time_mlp_in = nnx.Linear(2 * action_expert_config.width, action_expert_config.width, rngs=rngs)
-        self.action_time_mlp_out = nnx.Linear(action_expert_config.width, action_expert_config.width, rngs=rngs)
+        if self.pi05:
+            self.time_mlp_in = nnx.Linear(action_expert_config.width, action_expert_config.width, rngs=rngs)
+            self.time_mlp_out = nnx.Linear(action_expert_config.width, action_expert_config.width, rngs=rngs)
+        else:
+            self.state_proj = nnx.Linear(config.action_dim, action_expert_config.width, rngs=rngs)
+            self.action_time_mlp_in = nnx.Linear(
+                2 * action_expert_config.width, action_expert_config.width, rngs=rngs
+            )
+            self.action_time_mlp_out = nnx.Linear(action_expert_config.width, action_expert_config.width, rngs=rngs)
         self.action_out_proj = nnx.Linear(action_expert_config.width, config.action_dim, rngs=rngs)
 
         # Force guidance layers
@@ -247,22 +266,31 @@ class Pi0_Guidance(_model.BaseModel):
         input_mask = []
         ar_mask = []
         tokens = []
-        # add a single state token
-        state_token = self.state_proj(obs.state)[:, None, :]
-        tokens.append(state_token)
-        input_mask.append(jnp.ones((obs.state.shape[0], 1), dtype=jnp.bool_))
-        # image/language inputs do not attend to state or actions
-        ar_mask += [True]
+        if not self.pi05:
+            # add a single state token
+            state_token = self.state_proj(obs.state)[:, None, :]
+            tokens.append(state_token)
+            input_mask.append(jnp.ones((obs.state.shape[0], 1), dtype=jnp.bool_))
+            # image/language inputs do not attend to state or actions
+            ar_mask += [True]
 
         # embed timestep using sine-cosine positional encoding with sensitivity in the range [0, 1]
         time_emb = posemb_sincos(timestep, self.action_in_proj.out_features, min_period=4e-3, max_period=4.0)
-        # mix timestep + action information using an MLP
         action_tokens = self.action_in_proj(noisy_actions)
-        time_tokens = einops.repeat(time_emb, "b emb -> b s emb", s=self.action_horizon)
-        action_time_tokens = jnp.concatenate([action_tokens, time_tokens], axis=-1)
-        action_time_tokens = self.action_time_mlp_in(action_time_tokens)
-        action_time_tokens = nnx.swish(action_time_tokens)
-        action_time_tokens = self.action_time_mlp_out(action_time_tokens)
+        if self.pi05:
+            # Pi05 keeps state in discrete prompt; use timestep-conditioned bias on action tokens.
+            time_emb = self.time_mlp_in(time_emb)
+            time_emb = nnx.swish(time_emb)
+            time_emb = self.time_mlp_out(time_emb)
+            time_emb = nnx.swish(time_emb)
+            action_time_tokens = action_tokens + time_emb[:, None, :]
+        else:
+            # mix timestep + action information using an MLP
+            time_tokens = einops.repeat(time_emb, "b emb -> b s emb", s=self.action_horizon)
+            action_time_tokens = jnp.concatenate([action_tokens, time_tokens], axis=-1)
+            action_time_tokens = self.action_time_mlp_in(action_time_tokens)
+            action_time_tokens = nnx.swish(action_time_tokens)
+            action_time_tokens = self.action_time_mlp_out(action_time_tokens)
         tokens.append(action_time_tokens)
         input_mask.append(jnp.ones(action_time_tokens.shape[:2], dtype=jnp.bool_))
         # image/language/state inputs do not attend to action tokens
