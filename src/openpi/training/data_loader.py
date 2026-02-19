@@ -7,14 +7,25 @@ from typing import Literal, Protocol, SupportsIndex, TypeVar
 
 import jax
 import jax.numpy as jnp
-import lerobot.common.datasets.lerobot_dataset as lerobot_dataset
+import lerobot.datasets.lerobot_dataset as lerobot_dataset
 import numpy as np
 import torch
+from torch.utils.data import dataloader
+from multiprocessing.reduction import ForkingPickler
 
 import openpi.models.model as _model
 import openpi.training.config as _config
 from openpi.training.droid_rlds_dataset import DroidRldsDataset
 import openpi.transforms as _transforms
+
+def default_collate_override(batch):
+    dataloader._use_shared_memory = False
+    return dataloader.default_collate(batch)
+
+setattr(dataloader, 'default_collate', default_collate_override)
+
+for cls in torch._storage_classes:
+    ForkingPickler._extra_reducers.pop(cls, None)
 
 T_co = TypeVar("T_co", covariant=True)
 
@@ -137,12 +148,56 @@ def create_torch_dataset(
     if repo_id == "fake":
         return FakeDataset(model_config, num_samples=1024)
 
-    dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id)
+    # dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id)
+    # dataset = lerobot_dataset.LeRobotDataset(
+    #     data_config.repo_id,
+    #     delta_timestamps={
+    #         key: [t / dataset_meta.fps for t in range(action_horizon)] for key in data_config.action_sequence_keys
+    #     },
+    # )
+    
+    import json
+    from pathlib import Path
+    from lerobot.constants import HF_LEROBOT_HOME
+
+    def load_excluded_episodes_from_jsonl(jsonl_path: str | Path) -> set[int]:
+        """从 JSONL 文件加载要排除的 episode indices"""
+        excluded = set()
+        with open(jsonl_path, "r") as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    item = json.loads(line)
+                    excluded.add(item["episode_index"])
+        return excluded
+
+    def get_valid_episodes(
+        dataset_meta: lerobot_dataset.LeRobotDatasetMetadata,
+        excluded_jsonl: str | Path | None = None,
+    ) -> list[int]:
+        """获取有效的 episode 列表"""
+        all_episodes = set(range(dataset_meta.total_episodes))
+        excluded = load_excluded_episodes_from_jsonl(excluded_jsonl) if excluded_jsonl else set()
+        valid_episodes = sorted(all_episodes - excluded)
+        print(f"总 episodes: {dataset_meta.total_episodes}, 排除: {len(excluded)}, 有效: {len(valid_episodes)}")
+        
+        return valid_episodes
+
+    # 使用
+    dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(data_config.repo_id)
+
+    valid_episodes = get_valid_episodes(
+        dataset_meta,
+        excluded_jsonl=HF_LEROBOT_HOME / repo_id / "meta" / "quality_check.jsonl"
+    )
+
     dataset = lerobot_dataset.LeRobotDataset(
         data_config.repo_id,
         delta_timestamps={
-            key: [t / dataset_meta.fps for t in range(action_horizon)] for key in data_config.action_sequence_keys
+            key: [t / dataset_meta.fps for t in range(action_horizon)]
+            for key in data_config.action_sequence_keys
         },
+        episodes=valid_episodes,
     )
 
     if data_config.prompt_from_task:
@@ -320,7 +375,15 @@ def create_torch_data_loader(
             local_batch_size = batch_size
     else:
         local_batch_size = batch_size // jax.process_count()
-
+        if jax.process_count() > 1:
+            sampler = JaxProcessDistributedSampler(
+                dataset_size=len(dataset),
+                num_replicas=jax.process_count(),
+                rank=jax.process_index(),
+                shuffle=shuffle,
+                seed=seed,
+            )
+         
     logging.info(f"local_batch_size: {local_batch_size}")
     data_loader = TorchDataLoader(
         dataset,
@@ -378,6 +441,43 @@ def create_rlds_data_loader(
     return DataLoaderImpl(data_config, data_loader)
 
 
+class JaxProcessDistributedSampler(torch.utils.data.Sampler[int]):
+    """Simple sampler to split dataset indices across JAX processes.
+
+    Each process sees a disjoint slice of indices using striding by num_replicas.
+    Shuffling (if enabled) is deterministic via the provided seed.
+    """
+
+    def __init__(
+        self,
+        dataset_size: int,
+        *,
+        num_replicas: int,
+        rank: int,
+        shuffle: bool,
+        seed: int,
+    ) -> None:
+        self._dataset_size = max(0, dataset_size)
+        self._num_replicas = max(1, num_replicas)
+        self._rank = max(0, rank)
+        self._shuffle = shuffle
+        self._seed = seed
+
+    def __iter__(self):
+        indices = list(range(self._dataset_size))
+        if self._shuffle and self._dataset_size > 0:
+            g = torch.Generator()
+            g.manual_seed(self._seed)
+            indices = torch.randperm(self._dataset_size, generator=g).tolist()
+        # Strided split across processes; drop remainder for balance
+        indices = indices[self._rank :: self._num_replicas]
+        return iter(indices)
+
+    def __len__(self) -> int:
+        # Match strided selection length
+        return (self._dataset_size + self._num_replicas - 1) // self._num_replicas
+
+
 class TorchDataLoader:
     """Torch data loader implementation."""
 
@@ -409,9 +509,6 @@ class TorchDataLoader:
                 execute in the main process.
             seed: The seed to use for shuffling the data.
         """
-        if jax.process_count() > 1:
-            raise NotImplementedError("Data loading with multiple processes is not supported.")
-
         if len(dataset) < local_batch_size:
             raise ValueError(f"Local batch size ({local_batch_size}) is larger than the dataset size ({len(dataset)}).")
 

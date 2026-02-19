@@ -118,6 +118,7 @@ class RunningStats:
 
 
 class _NormStatsDict(pydantic.BaseModel):
+    model_config = pydantic.ConfigDict(arbitrary_types_allowed=True, extra='ignore')
     norm_stats: dict[str, NormStats]
 
 
@@ -126,9 +127,25 @@ def serialize_json(norm_stats: dict[str, NormStats]) -> str:
     return _NormStatsDict(norm_stats=norm_stats).model_dump_json(indent=2)
 
 
+# def deserialize_json(data: str) -> dict[str, NormStats]:
+#     """Deserialize the running statistics from a JSON string."""
+#     return _NormStatsDict(**json.loads(data)).norm_stats
 def deserialize_json(data: str) -> dict[str, NormStats]:
-    """Deserialize the running statistics from a JSON string."""
-    return _NormStatsDict(**json.loads(data)).norm_stats
+    raw_data = json.loads(data)
+    raw_stats = raw_data.get("norm_stats", raw_data)
+    
+    final_stats = {}
+    for key, v in raw_stats.items():
+        q01 = v.get("q01") if v.get("q01") is not None else v.get("min")
+        q99 = v.get("q99") if v.get("q99") is not None else v.get("max")
+        
+        final_stats[key] = NormStats(
+            mean=np.array(v["mean"], dtype=np.float32),
+            std=np.array(v["std"], dtype=np.float32),
+            q01=np.array(q01, dtype=np.float32) if q01 is not None else None,
+            q99=np.array(q99, dtype=np.float32) if q99 is not None else None,
+        )
+    return final_stats
 
 
 def save(directory: pathlib.Path | str, norm_stats: dict[str, NormStats]) -> None:
@@ -140,7 +157,7 @@ def save(directory: pathlib.Path | str, norm_stats: dict[str, NormStats]) -> Non
 
 def load(directory: pathlib.Path | str) -> dict[str, NormStats]:
     """Load the normalization stats from a directory."""
-    path = pathlib.Path(directory) / "norm_stats.json"
+    path = pathlib.Path(directory) / "norm_stats.json" if (pathlib.Path(directory) / "norm_stats.json").exists() else pathlib.Path(directory) / "stats.json"
     if not path.exists():
         raise FileNotFoundError(f"Norm stats file not found at: {path}")
     return deserialize_json(path.read_text())
