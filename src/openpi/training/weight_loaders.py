@@ -52,20 +52,23 @@ class CheckpointWeightLoader(WeightLoader):
     def load(self, params: at.Params) -> at.Params:
         # We are loading np.ndarray and relying on the training code to properly convert and shard the params.
         loaded_params = _model.restore_params(download.maybe_download(self.params_path), restore_type=np.ndarray)
-        
-        missing_patterns = [".*lora.*"]
-        
-        if "effort_proj_in" in params and "effort_proj_in" not in loaded_params:
-            missing_patterns.append("effort_proj.*")
-        
-        if "force_in_proj" in params and "force_in_proj" not in loaded_params:
-            missing_patterns.append("force_in_proj")
-        
-        if "limoe" in params and "limoe" not in loaded_params:
-            missing_patterns.append("limoe")
-        
+
+        flat_ref = flax.traverse_util.flatten_dict(params, sep="/")
+        flat_loaded = flax.traverse_util.flatten_dict(loaded_params, sep="/")
+
+        missing_patterns = [r".*lora.*"]
+
+        def _has_prefix(tree: dict[str, at.Array], prefix: str) -> bool:
+            return any(k.startswith(prefix) for k in tree)
+
+        # ForceVLA modules do not exist in pi0/pi05 base checkpoints.
+        if _has_prefix(flat_ref, "force_in_proj/") and not _has_prefix(flat_loaded, "force_in_proj/"):
+            missing_patterns.append(r"force_in_proj/.*")
+        if _has_prefix(flat_ref, "limoe/") and not _has_prefix(flat_loaded, "limoe/"):
+            missing_patterns.append(r"limoe/.*")
+
         missing_regex = "|".join(missing_patterns)
-        
+
         # Add all missing weights.
         return _merge_params(loaded_params, params, missing_regex=missing_regex)
 
