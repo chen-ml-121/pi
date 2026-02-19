@@ -171,13 +171,21 @@ class Pi0_Guidance(_model.BaseModel):
         action_expert_config = _gemma.get_config(config.action_expert_variant)
 
         # TODO: rewrite gemma in NNX. For now, use bridge.
+        # 关键修改：与原始 Pi0 保持一致，使用 adarms 参数
         llm = nnx_bridge.ToNNX(
             _gemma.Module(
                 configs=[paligemma_config, action_expert_config],
                 embed_dtype=config.dtype,
+                adarms=config.pi05,  # 与原始 Pi0 一致
             )
         )
-        llm.lazy_init(rngs=rngs, method="init")
+        # 关键修改：与原始 Pi0 保持一致的初始化方式
+        llm.lazy_init(
+            rngs=rngs, 
+            method="init", 
+            use_adarms=[False, True] if config.pi05 else [False, False]
+        )
+        
         img = nnx_bridge.ToNNX(
             _siglip.Module(
                 num_classes=paligemma_config.width,
@@ -203,10 +211,10 @@ class Pi0_Guidance(_model.BaseModel):
             self.action_time_mlp_out = nnx.Linear(action_expert_config.width, action_expert_config.width, rngs=rngs)
         self.action_out_proj = nnx.Linear(action_expert_config.width, config.action_dim, rngs=rngs)
 
-        # Force guidance layers
+        # Force guidance layers (新增的层，不在原始权重中)
         self.force_in_proj = nnx.Linear(config.force_dim, paligemma_config.width, rngs=rngs)
 
-        # LIMoE block for force-guided attention
+        # LIMoE block for force-guided attention (新增的层，不在原始权重中)
         limoe = nnx_bridge.ToNNX(
             _limoe.LIMoEBlock(
                 mlp_dim=paligemma_config.width,
@@ -219,6 +227,9 @@ class Pi0_Guidance(_model.BaseModel):
         dummy_input = jnp.zeros((32, 200, paligemma_config.width))
         limoe.lazy_init(dummy_input, True, rngs=rngs)
         self.limoe = limoe
+
+        # This attribute gets automatically set by model.train() and model.eval().
+        self.deterministic = True
 
     @at.typecheck
     def embed_prefix(
@@ -262,6 +273,7 @@ class Pi0_Guidance(_model.BaseModel):
         at.Bool[at.Array, "b s"],
         at.Bool[at.Array, " s"],
         at.Float[at.Array, "b 1 emb"],
+        at.Float[at.Array, "b emb"] | None,
     ]:
         input_mask = []
         ar_mask = []
@@ -274,25 +286,30 @@ class Pi0_Guidance(_model.BaseModel):
             # image/language inputs do not attend to state or actions
             ar_mask += [True]
 
+        action_tokens = self.action_in_proj(noisy_actions)
         # embed timestep using sine-cosine positional encoding with sensitivity in the range [0, 1]
         time_emb = posemb_sincos(timestep, self.action_in_proj.out_features, min_period=4e-3, max_period=4.0)
-        action_tokens = self.action_in_proj(noisy_actions)
+        
         if self.pi05:
-            # Pi05 keeps state in discrete prompt; use timestep-conditioned bias on action tokens.
-            time_emb = self.time_mlp_in(time_emb)
-            time_emb = nnx.swish(time_emb)
-            time_emb = self.time_mlp_out(time_emb)
-            time_emb = nnx.swish(time_emb)
-            action_time_tokens = action_tokens + time_emb[:, None, :]
+            # time MLP (for adaRMS) - 与原始 Pi0 一致
+            time_emb_processed = self.time_mlp_in(time_emb)
+            time_emb_processed = nnx.swish(time_emb_processed)
+            time_emb_processed = self.time_mlp_out(time_emb_processed)
+            time_emb_processed = nnx.swish(time_emb_processed)
+            action_expert_tokens = action_tokens
+            adarms_cond = time_emb_processed
         else:
-            # mix timestep + action information using an MLP
+            # mix timestep + action information using an MLP (no adaRMS) - 与原始 Pi0 一致
             time_tokens = einops.repeat(time_emb, "b emb -> b s emb", s=self.action_horizon)
             action_time_tokens = jnp.concatenate([action_tokens, time_tokens], axis=-1)
             action_time_tokens = self.action_time_mlp_in(action_time_tokens)
             action_time_tokens = nnx.swish(action_time_tokens)
             action_time_tokens = self.action_time_mlp_out(action_time_tokens)
-        tokens.append(action_time_tokens)
-        input_mask.append(jnp.ones(action_time_tokens.shape[:2], dtype=jnp.bool_))
+            action_expert_tokens = action_time_tokens
+            adarms_cond = None
+            
+        tokens.append(action_expert_tokens)
+        input_mask.append(jnp.ones(action_expert_tokens.shape[:2], dtype=jnp.bool_))
         # image/language/state inputs do not attend to action tokens
         ar_mask += [True] + ([False] * (self.action_horizon - 1))
         tokens = jnp.concatenate(tokens, axis=1)
@@ -304,7 +321,7 @@ class Pi0_Guidance(_model.BaseModel):
             raise ValueError("Pi0_Guidance requires observation.effort for force guidance.")
         force_tokens = self.force_in_proj(obs.effort[:, None, :])
 
-        return tokens, input_mask, ar_mask, force_tokens
+        return tokens, input_mask, ar_mask, force_tokens, adarms_cond
 
     @override
     def compute_loss(
@@ -322,13 +339,18 @@ class Pi0_Guidance(_model.BaseModel):
 
         # one big forward pass of prefix + suffix at once
         prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
-        suffix_tokens, suffix_mask, suffix_ar_mask, force_tokens = self.embed_suffix(observation, x_t, time)
+        suffix_tokens, suffix_mask, suffix_ar_mask, force_tokens, adarms_cond = self.embed_suffix(observation, x_t, time)
         input_mask = jnp.concatenate([prefix_mask, suffix_mask], axis=1)
         ar_mask = jnp.concatenate([prefix_ar_mask, suffix_ar_mask], axis=0)
         attn_mask = make_attn_mask(input_mask, ar_mask)
         positions = jnp.cumsum(input_mask, axis=1) - 1
+        
+        # 与原始 Pi0 一致的 LLM 调用方式
         (prefix_out, suffix_out), _ = self.PaliGemma.llm(
-            [prefix_tokens, suffix_tokens], mask=attn_mask, positions=positions
+            [prefix_tokens, suffix_tokens], 
+            mask=attn_mask, 
+            positions=positions,
+            adarms_cond=[None, adarms_cond]
         )
 
         # LIMoE processing with force guidance
@@ -347,13 +369,15 @@ class Pi0_Guidance(_model.BaseModel):
         observation: _model.Observation,
         *,
         num_steps: int | at.Int[at.Array, ""] = 10,
+        noise: at.Float[at.Array, "b ah ad"] | None = None,
     ) -> _model.Actions:
         observation = _model.preprocess_observation(None, observation, train=False)
         # note that we use the convention more common in diffusion literature, where t=1 is noise and t=0 is the target
         # distribution. yes, this is the opposite of the pi0 paper, and I'm sorry.
         dt = -1.0 / num_steps
         batch_size = observation.state.shape[0]
-        noise = jax.random.normal(rng, (batch_size, self.action_horizon, self.action_dim))
+        if noise is None:
+            noise = jax.random.normal(rng, (batch_size, self.action_horizon, self.action_dim))
 
         # first fill KV cache with a forward pass of the prefix
         prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
@@ -365,7 +389,7 @@ class Pi0_Guidance(_model.BaseModel):
 
         def step(carry):
             x_t, time = carry
-            suffix_tokens, suffix_mask, suffix_ar_mask, force_tokens = self.embed_suffix(
+            suffix_tokens, suffix_mask, suffix_ar_mask, force_tokens, adarms_cond = self.embed_suffix(
                 observation, x_t, jnp.broadcast_to(time, batch_size)
             )
             # `suffix_attn_mask` is shape (b, suffix_len, suffix_len) indicating how the suffix tokens can attend to each
@@ -386,7 +410,11 @@ class Pi0_Guidance(_model.BaseModel):
             positions = jnp.sum(prefix_mask, axis=-1)[:, None] + jnp.cumsum(suffix_mask, axis=-1) - 1
 
             (prefix_out, suffix_out), _ = self.PaliGemma.llm(
-                [None, suffix_tokens], mask=full_attn_mask, positions=positions, kv_cache=kv_cache
+                [None, suffix_tokens],
+                mask=full_attn_mask,
+                positions=positions,
+                kv_cache=kv_cache,
+                adarms_cond=[None, adarms_cond],
             )
             assert prefix_out is None
 
