@@ -682,43 +682,51 @@ _CONFIGS = [
         num_workers=64
     ),
     #
-    # Flexiv LoRA configs.
+    # ForceVLA configs.
     #
     TrainConfig(
-        name="pi0_flexiv_policy_input_force",
-        model=pi0_config.Pi0Config(paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"),
-        data=LeRobotFlexivInputFDataConfig(
-            repo_id="flexiv_shovel_cereals_inputForce",
-            assets=AssetsConfig(
-                assets_dir=HF_LEROBOT_HOME,
-                asset_id="flexiv_shovel_cereals_inputForce/meta",
-            ),
-            base_config=DataConfig(prompt_from_task=True),
-        ),
-        weight_loader=weight_loaders.CheckpointWeightLoader("/home/qiaojun/flexiv_pi0-dev/params"),
-        num_train_steps=50_000,
-        freeze_filter=pi0_config.Pi0Config(
-            paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"
-        ).get_freeze_filter(),
-        ema_decay=None,
-    ),
-    TrainConfig(
-        name="pi0_guidance_lora",
+        name="pi0_flexiv_forcevla",
         model=pi0_guidance.Pi0_GuidanceConfig(paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"),
         data=LeRobotFlexivInputFDataConfig(
-            repo_id="flexiv_shovel_cereals_inputForce",
+            repo_id="flexiv_v2.1_cr_all_merged",
             assets=AssetsConfig(
                 assets_dir=HF_LEROBOT_HOME,
-                asset_id="flexiv_shovel_cereals_inputForce/meta",
+                asset_id="flexiv_v2.1_cr_all_merged/meta",
             ),
             base_config=DataConfig(prompt_from_task=True),
         ),
-        weight_loader=weight_loaders.Pi0GuidanceWeightLoader("/home/qiaojun/flexiv_pi0-dev/params"),
+        weight_loader=weight_loaders.Pi0GuidanceWeightLoader("s3://openpi-assets/checkpoints/pi0_base/params"),
         num_train_steps=50_000,
         freeze_filter=pi0_guidance.Pi0_GuidanceConfig(
             paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"
         ).get_freeze_filter(),
         ema_decay=None,
+    ),
+    TrainConfig(
+        name="pi05_flexiv_multitask",
+        model=pi0_guidance.Pi0_GuidanceConfig(pi05=True),
+        data=FlexivDataConfig(
+            repo_id="merged_data_0107_v3.0",
+            assets=AssetsConfig(
+                assets_dir=HF_LEROBOT_HOME,
+                asset_id="merged_data_0107_v3.0/meta",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+        ),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=1000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        checkpoint_base_dir="/robby/share/robbyvla/zhihuan/ckpt/openpi",
+        weight_loader=weight_loaders.Pi0GuidanceWeightLoader("/robby/share/robbyvla/zhihuan/cache/openpi/openpi-assets/checkpoints/pi05_base/params"),
+        log_interval=1,
+        save_interval=1000,
+        keep_period=5000,
+        num_train_steps=50_000,
+        batch_size=256,
+        num_workers=16
     ),
     #
     # Fine-tuning Libero configs.
