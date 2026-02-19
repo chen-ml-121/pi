@@ -10,6 +10,8 @@ import openpi.models.model as _model
 import openpi.shared.array_typing as at
 import openpi.shared.download as download
 
+# from pathlib import Path
+
 logger = logging.getLogger(__name__)
 
 
@@ -50,8 +52,22 @@ class CheckpointWeightLoader(WeightLoader):
     def load(self, params: at.Params) -> at.Params:
         # We are loading np.ndarray and relying on the training code to properly convert and shard the params.
         loaded_params = _model.restore_params(download.maybe_download(self.params_path), restore_type=np.ndarray)
-        # Add all missing LoRA weights.
-        return _merge_params(loaded_params, params, missing_regex=".*lora.*")
+        
+        missing_patterns = [".*lora.*"]
+        
+        if "effort_proj_in" in params and "effort_proj_in" not in loaded_params:
+            missing_patterns.append("effort_proj.*")
+        
+        if "force_in_proj" in params and "force_in_proj" not in loaded_params:
+            missing_patterns.append("force_in_proj")
+        
+        if "limoe" in params and "limoe" not in loaded_params:
+            missing_patterns.append("limoe")
+        
+        missing_regex = "|".join(missing_patterns)
+        
+        # Add all missing weights.
+        return _merge_params(loaded_params, params, missing_regex=missing_regex)
 
 
 @dataclasses.dataclass(frozen=True)
