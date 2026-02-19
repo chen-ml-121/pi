@@ -6,7 +6,7 @@ import dataclasses
 import difflib
 import logging
 import pathlib
-from typing import Any, Protocol, TypeAlias
+from typing import Any, Literal, Protocol, TypeAlias
 
 import etils.epath as epath
 import flax.nnx as nnx
@@ -14,7 +14,7 @@ from typing_extensions import override
 import tyro
 
 import openpi.models.model as _model
-import openpi.models.pi0 as pi0
+import openpi.models.pi0_config as pi0_config
 import openpi.models.pi0_fast as pi0_fast
 import openpi.models.pi0_guidance as pi0_guidance
 import openpi.models.tokenizer as _tokenizer
@@ -72,34 +72,40 @@ class ModelTransformFactory(GroupFactory):
     default_prompt: str | None = None
 
     def __call__(self, model_config: _model.BaseModelConfig) -> _transforms.Group:
-        match model_config.model_type:
-            case _model.ModelType.PI0:
-                return _transforms.Group(
-                    inputs=[
-                        _transforms.InjectDefaultPrompt(self.default_prompt),
-                        _transforms.ResizeImages(224, 224),
-                        _transforms.TokenizePrompt(
-                            _tokenizer.PaligemmaTokenizer(model_config.max_token_len),
-                        ),
-                    ],
-                )
-            case _model.ModelType.PI0_FAST:
-                return _transforms.Group(
-                    inputs=[
-                        _transforms.InjectDefaultPrompt(self.default_prompt),
-                        _transforms.ResizeImages(224, 224),
-                        _transforms.TokenizeFASTInputs(
-                            _tokenizer.FASTTokenizer(model_config.max_token_len),
-                        ),
-                    ],
-                    outputs=[
-                        _transforms.ExtractFASTActions(
-                            _tokenizer.FASTTokenizer(model_config.max_token_len),
-                            action_horizon=model_config.action_horizon,
-                            action_dim=model_config.action_dim,
-                        )
-                    ],
-                )
+        model_type = model_config.model_type
+        pi05_model_type = getattr(_model.ModelType, "PI05", None)
+
+        if model_type == _model.ModelType.PI0 or (pi05_model_type is not None and model_type == pi05_model_type):
+            return _transforms.Group(
+                inputs=[
+                    _transforms.InjectDefaultPrompt(self.default_prompt),
+                    _transforms.ResizeImages(224, 224),
+                    _transforms.TokenizePrompt(
+                        _tokenizer.PaligemmaTokenizer(model_config.max_token_len),
+                    ),
+                ],
+            )
+
+        if model_type == _model.ModelType.PI0_FAST:
+            tokenizer_cls = getattr(model_config, "fast_model_tokenizer", None) or _tokenizer.FASTTokenizer
+            tokenizer_kwargs = getattr(model_config, "fast_model_tokenizer_kwargs", None) or {}
+            tokenizer = tokenizer_cls(model_config.max_token_len, **tokenizer_kwargs)
+            return _transforms.Group(
+                inputs=[
+                    _transforms.InjectDefaultPrompt(self.default_prompt),
+                    _transforms.ResizeImages(224, 224),
+                    _transforms.TokenizeFASTInputs(tokenizer),
+                ],
+                outputs=[
+                    _transforms.ExtractFASTActions(
+                        tokenizer,
+                        action_horizon=model_config.action_horizon,
+                        action_dim=model_config.action_dim,
+                    )
+                ],
+            )
+
+        raise ValueError(f"Unsupported model type: {model_type}")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -112,7 +118,7 @@ class DataConfigFactory(abc.ABC):
     def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
         """Create a data config."""
 
-    def create_base_config(self, assets_dirs: pathlib.Path) -> DataConfig:
+    def create_base_config(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
         repo_id = self.repo_id if self.repo_id is not tyro.MISSING else None
         asset_id = self.assets.asset_id or repo_id
         return dataclasses.replace(
@@ -120,6 +126,7 @@ class DataConfigFactory(abc.ABC):
             repo_id=repo_id,
             asset_id=asset_id,
             norm_stats=self._load_norm_stats(epath.Path(self.assets.assets_dir or assets_dirs), asset_id),
+            use_quantile_norm=model_config.model_type != ModelType.PI0,
         )
 
     def _load_norm_stats(self, assets_dir: epath.Path, asset_id: str | None) -> dict[str, _transforms.NormStats] | None:
@@ -152,145 +159,9 @@ class SimpleDataConfig(DataConfigFactory):
     @override
     def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
         return dataclasses.replace(
-            self.create_base_config(assets_dirs),
+            self.create_base_config(assets_dirs, model_config),
             data_transforms=self.data_transforms(model_config),
             model_transforms=self.model_transforms(model_config),
-            use_quantile_norm=model_config.model_type == ModelType.PI0_FAST,
-        )
-
-
-@dataclasses.dataclass(frozen=True)
-class LeRobotFlexivDataConfig(DataConfigFactory):
-    """Flexiv data config for LeRobot format."""
-    action_sequence_keys: Sequence[str] = ("action",)
-
-    @override
-    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
-        print("-----------------")
-        print("Data is loading..")
-        print("-----------------")
-        repack_transform = _transforms.Group(
-            inputs=[
-                _transforms.RepackTransform(
-                    {
-                        "image": "observation.image",
-                        "wrist_image": "observation.wrist_image",
-                        "state": "observation.state",
-                        "actions": "action",
-                        "prompt": "prompt",
-                    }
-                )
-            ]
-        )
-        data_transforms = _transforms.Group(
-            inputs=[flexiv_policy.FlexivInputs(action_dim=model_config.action_dim, model_type=model_config.model_type)],
-            outputs=[flexiv_policy.FlexivOutputs()],
-        )
-
-        delta_action_mask = _transforms.make_bool_mask(7, -1)
-        data_transforms = data_transforms.push(
-            inputs=[_transforms.DeltaActions(delta_action_mask)],
-            outputs=[_transforms.AbsoluteActions(delta_action_mask)],
-        )
-
-        model_transforms = ModelTransformFactory()(model_config)
-
-        return dataclasses.replace(
-            self.create_base_config(assets_dirs),
-            repack_transforms=repack_transform,
-            data_transforms=data_transforms,
-            model_transforms=model_transforms,
-            action_sequence_keys=self.action_sequence_keys,
-        )
-
-
-@dataclasses.dataclass(frozen=True)
-class LeRobotFlexivQEEFDataConfig(DataConfigFactory):
-    """Flexiv data config with qpos state and eef action."""
-    action_sequence_keys: Sequence[str] = ("action",)
-
-    @override
-    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
-        print("-----------------")
-        print("Data is Loading..")
-        print("-----------------")
-        repack_transform = _transforms.Group(
-            inputs=[
-                _transforms.RepackTransform(
-                    {
-                        "image": "observation.image",
-                        "wrist_image": "observation.wrist_image",
-                        "state": "observation.state",
-                        "actions": "action",
-                        "prompt": "prompt",
-                    }
-                )
-            ]
-        )
-        data_transforms = _transforms.Group(
-            inputs=[flexiv_policy.FlexivInputs(action_dim=model_config.action_dim, model_type=model_config.model_type)],
-            outputs=[flexiv_policy.FlexivOutputs()],
-        )
-
-        delta_action_mask = _transforms.make_bool_mask(6, -1)
-        data_transforms = data_transforms.push(
-            inputs=[_transforms.DeltaActions(delta_action_mask)],
-            outputs=[_transforms.AbsoluteActions(delta_action_mask)],
-        )
-
-        model_transforms = ModelTransformFactory()(model_config)
-
-        return dataclasses.replace(
-            self.create_base_config(assets_dirs),
-            repack_transforms=repack_transform,
-            data_transforms=data_transforms,
-            model_transforms=model_transforms,
-            action_sequence_keys=self.action_sequence_keys,
-        )
-
-
-@dataclasses.dataclass(frozen=True)
-class LeRobotFlexivEEFEEFDataConfig(DataConfigFactory):
-    """Flexiv data config with eef state and eef action."""
-    action_sequence_keys: Sequence[str] = ("action",)
-
-    @override
-    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
-        print("-----------------")
-        print("Data is LOading..")
-        print("-----------------")
-        repack_transform = _transforms.Group(
-            inputs=[
-                _transforms.RepackTransform(
-                    {
-                        "image": "observation.image",
-                        "wrist_image": "observation.wrist_image",
-                        "state": "observation.state",
-                        "actions": "action",
-                        "prompt": "prompt",
-                    }
-                )
-            ]
-        )
-        data_transforms = _transforms.Group(
-            inputs=[flexiv_policy.FlexivInputs(action_dim=model_config.action_dim, model_type=model_config.model_type)],
-            outputs=[flexiv_policy.FlexivOutputs()],
-        )
-
-        delta_action_mask = _transforms.make_bool_mask(6, -1)
-        data_transforms = data_transforms.push(
-            inputs=[_transforms.DeltaActions(delta_action_mask)],
-            outputs=[_transforms.AbsoluteActions(delta_action_mask)],
-        )
-
-        model_transforms = ModelTransformFactory()(model_config)
-
-        return dataclasses.replace(
-            self.create_base_config(assets_dirs),
-            repack_transforms=repack_transform,
-            data_transforms=data_transforms,
-            model_transforms=model_transforms,
-            action_sequence_keys=self.action_sequence_keys,
         )
 
 
@@ -308,9 +179,11 @@ class LeRobotFlexivInputFDataConfig(DataConfigFactory):
             inputs=[
                 _transforms.RepackTransform(
                     {
-                        "image": "observation.image",
-                        "wrist_image": "observation.wrist_image",
-                        "state": "observation.state",
+                        "observation.images.cam1": "observation.images.cam1",
+                        "observation.images.cam2": "observation.images.cam2",
+                        "observation.images.cam3": "observation.images.cam3",
+                        "observation.state": "observation.state",
+                        "observation.effort": "observation.effort",
                         "actions": "action",
                         "prompt": "prompt",
                     }
@@ -331,7 +204,7 @@ class LeRobotFlexivInputFDataConfig(DataConfigFactory):
         model_transforms = ModelTransformFactory()(model_config)
 
         return dataclasses.replace(
-            self.create_base_config(assets_dirs),
+            self.create_base_config(assets_dirs, model_config),
             repack_transforms=repack_transform,
             data_transforms=data_transforms,
             model_transforms=model_transforms,
@@ -375,7 +248,7 @@ class LeRobotAlohaDataConfig(DataConfigFactory):
         model_transforms = ModelTransformFactory(default_prompt=self.default_prompt)(model_config)
 
         return dataclasses.replace(
-            self.create_base_config(assets_dirs),
+            self.create_base_config(assets_dirs, model_config),
             repack_transforms=self.repack_transforms,
             data_transforms=data_transforms,
             model_transforms=model_transforms,
@@ -417,7 +290,7 @@ class LeRobotLiberoDataConfig(DataConfigFactory):
         model_transforms = ModelTransformFactory()(model_config)
 
         return dataclasses.replace(
-            self.create_base_config(assets_dirs),
+            self.create_base_config(assets_dirs, model_config),
             repack_transforms=repack_transform,
             data_transforms=data_transforms,
             model_transforms=model_transforms,
@@ -461,7 +334,7 @@ class FrankaDataConfig(DataConfigFactory):
         model_transforms = ModelTransformFactory()(model_config)
 
         return dataclasses.replace(
-            self.create_base_config(assets_dirs),
+            self.create_base_config(assets_dirs, model_config),
             repack_transforms=repack_transform,
             data_transforms=data_transforms,
             model_transforms=model_transforms,
@@ -507,7 +380,7 @@ class FlexivDataConfig(DataConfigFactory):
         model_transforms = ModelTransformFactory()(model_config)
 
         return dataclasses.replace(
-            self.create_base_config(assets_dirs),
+            self.create_base_config(assets_dirs, model_config),
             repack_transforms=repack_transform,
             data_transforms=data_transforms,
             model_transforms=model_transforms,
@@ -563,7 +436,7 @@ class RLDSDroidDataConfig(DataConfigFactory):
         assert self.rlds_data_dir is not None, "Need to set rlds data dir for RLDS data loader."
 
         return dataclasses.replace(
-            self.create_base_config(assets_dirs),
+            self.create_base_config(assets_dirs, model_config),
             repack_transforms=repack_transform,
             data_transforms=data_transforms,
             model_transforms=model_transforms,
@@ -601,7 +474,7 @@ class LeRobotDROIDDataConfig(DataConfigFactory):
         model_transforms = ModelTransformFactory()(model_config)
 
         return dataclasses.replace(
-            self.create_base_config(assets_dirs),
+            self.create_base_config(assets_dirs, model_config),
             repack_transforms=repack_transform,
             data_transforms=data_transforms,
             model_transforms=model_transforms,
@@ -613,8 +486,10 @@ class TrainConfig:
     name: tyro.conf.Suppress[str]
     project_name: str = "openpi"
     exp_name: str = tyro.MISSING
-    model: _model.BaseModelConfig = dataclasses.field(default_factory=pi0.Pi0Config)
+    model: _model.BaseModelConfig = dataclasses.field(default_factory=pi0_config.Pi0Config)
     weight_loader: weight_loaders.WeightLoader = dataclasses.field(default_factory=weight_loaders.NoOpWeightLoader)
+    pytorch_weight_path: str | None = None
+    pytorch_training_precision: Literal["bfloat16", "float32"] = "bfloat16"
     lr_schedule: _optimizer.LRScheduleConfig = dataclasses.field(default_factory=_optimizer.CosineDecaySchedule)
     optimizer: _optimizer.OptimizerConfig = dataclasses.field(default_factory=_optimizer.AdamW)
     ema_decay: float | None = 0.99
@@ -660,7 +535,7 @@ _CONFIGS = [
     #
     TrainConfig(
         name="pi0_aloha",
-        model=pi0.Pi0Config(),
+        model=pi0_config.Pi0Config(),
         data=LeRobotAlohaDataConfig(
             repo_id="aloha",
             assets=AssetsConfig(asset_id="trossen"),
@@ -668,7 +543,7 @@ _CONFIGS = [
     ),
     TrainConfig(
         name="pi0_aloha_towel",
-        model=pi0.Pi0Config(),
+        model=pi0_config.Pi0Config(),
         data=LeRobotAlohaDataConfig(
             repo_id="aloha_towel",
             assets=AssetsConfig(asset_id="trossen"),
@@ -677,7 +552,7 @@ _CONFIGS = [
     ),
     TrainConfig(
         name="pi0_aloha_tupperware",
-        model=pi0.Pi0Config(),
+        model=pi0_config.Pi0Config(),
         data=LeRobotAlohaDataConfig(
             repo_id="aloha_tupperware",
             assets=AssetsConfig(asset_id="trossen"),
@@ -689,7 +564,7 @@ _CONFIGS = [
     #
     TrainConfig(
         name="pi0_droid",
-        model=pi0.Pi0Config(action_horizon=10),
+        model=pi0_config.Pi0Config(action_horizon=10),
         data=SimpleDataConfig(
             repo_id="droid",
             assets=AssetsConfig(asset_id="droid"),
@@ -718,7 +593,7 @@ _CONFIGS = [
     #
     TrainConfig(
         name="pi0_flexiv",
-        model=pi0.Pi0Config(),
+        model=pi0_config.Pi0Config(),
         data=FlexivDataConfig(
             repo_id="flexiv/lift_the_box",
             assets=AssetsConfig(
@@ -739,7 +614,7 @@ _CONFIGS = [
     ),
     TrainConfig(
         name="pi05_flexiv",
-        model=pi0.Pi0Config(pi05=True),
+        model=pi0_config.Pi0Config(pi05=True),
         data=FlexivDataConfig(
             repo_id="flexiv/power_strip_switch",
             assets=AssetsConfig(
@@ -765,7 +640,7 @@ _CONFIGS = [
     ),
     TrainConfig(
         name="pi05_flexiv_multitask",
-        model=pi0.Pi0Config(pi05=True),
+        model=pi0_config.Pi0Config(pi05=True),
         data=FlexivDataConfig(
             repo_id="merged_data_0107_v3.0",
             assets=AssetsConfig(
@@ -791,7 +666,7 @@ _CONFIGS = [
     ),
     TrainConfig(
         name="pi0_franka_suction",
-        model=pi0.Pi0Config(),
+        model=pi0_config.Pi0Config(),
         data=FrankaDataConfig(
             repo_id="Place_the_packge_on_the_conveyor",
             assets=AssetsConfig(
@@ -810,82 +685,8 @@ _CONFIGS = [
     # Flexiv LoRA configs.
     #
     TrainConfig(
-        name="pi0_flexiv_lora",
-        model=pi0.Pi0Config(paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"),
-        data=LeRobotFlexivDataConfig(
-            repo_id="flexiv_box_pp_targetpose",
-            assets=AssetsConfig(
-                assets_dir=HF_LEROBOT_HOME,
-                asset_id="flexiv_box_pp_targetpose/meta",
-            ),
-            base_config=DataConfig(prompt_from_task=True),
-        ),
-        weight_loader=weight_loaders.CheckpointWeightLoader("/home/qiaojun/flexiv_pi0-dev/params"),
-        num_train_steps=50_000,
-        freeze_filter=pi0.Pi0Config(
-            paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"
-        ).get_freeze_filter(),
-        ema_decay=None,
-    ),
-    TrainConfig(
-        name="pi0_flexiv_lora_qpos_eef_action",
-        model=pi0.Pi0Config(paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"),
-        data=LeRobotFlexivQEEFDataConfig(
-            repo_id="flexiv_boxppfixed_stateq_actioneef_new",
-            assets=AssetsConfig(
-                assets_dir=HF_LEROBOT_HOME,
-                asset_id="flexiv_boxppfixed_stateq_actioneef_new/meta",
-            ),
-            base_config=DataConfig(prompt_from_task=True),
-        ),
-        weight_loader=weight_loaders.CheckpointWeightLoader("/home/qiaojun/flexiv_pi0-dev/params"),
-        num_train_steps=50_000,
-        freeze_filter=pi0.Pi0Config(
-            paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"
-        ).get_freeze_filter(),
-        ema_decay=None,
-    ),
-    TrainConfig(
-        name="pi0_flexiv_lora_eef_pos_eef_action",
-        model=pi0.Pi0Config(paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"),
-        data=LeRobotFlexivEEFEEFDataConfig(
-            repo_id="flexiv_shovel_cereals_noForce",
-            assets=AssetsConfig(
-                assets_dir=HF_LEROBOT_HOME,
-                asset_id="flexiv_shovel_cereals_noForce/meta",
-            ),
-            base_config=DataConfig(prompt_from_task=True),
-        ),
-        weight_loader=weight_loaders.CheckpointWeightLoader("/home/qiaojun/flexiv_pi0-dev/params"),
-        num_train_steps=50_000,
-        freeze_filter=pi0.Pi0Config(
-            paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"
-        ).get_freeze_filter(),
-        ema_decay=None,
-    ),
-    TrainConfig(
-        name="pi0_fast_flexiv_noforce_lora",
-        model=pi0_fast.Pi0FASTConfig(
-            action_dim=7, action_horizon=10, max_token_len=180, paligemma_variant="gemma_2b_lora"
-        ),
-        data=LeRobotFlexivEEFEEFDataConfig(
-            repo_id="flexiv_shovel_cereals_noForce",
-            assets=AssetsConfig(
-                assets_dir=HF_LEROBOT_HOME,
-                asset_id="flexiv_shovel_cereals_noForce/meta",
-            ),
-            base_config=DataConfig(prompt_from_task=True),
-        ),
-        weight_loader=weight_loaders.CheckpointWeightLoader("/home/qiaojun/flexiv_pi0-dev/openpi-assets/checkpoints/pi0_fast_base/params"),
-        num_train_steps=50_000,
-        freeze_filter=pi0_fast.Pi0FASTConfig(
-            action_dim=7, action_horizon=10, max_token_len=180, paligemma_variant="gemma_2b_lora"
-        ).get_freeze_filter(),
-        ema_decay=None,
-    ),
-    TrainConfig(
         name="pi0_flexiv_policy_input_force",
-        model=pi0.Pi0Config(paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"),
+        model=pi0_config.Pi0Config(paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"),
         data=LeRobotFlexivInputFDataConfig(
             repo_id="flexiv_shovel_cereals_inputForce",
             assets=AssetsConfig(
@@ -896,7 +697,7 @@ _CONFIGS = [
         ),
         weight_loader=weight_loaders.CheckpointWeightLoader("/home/qiaojun/flexiv_pi0-dev/params"),
         num_train_steps=50_000,
-        freeze_filter=pi0.Pi0Config(
+        freeze_filter=pi0_config.Pi0Config(
             paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"
         ).get_freeze_filter(),
         ema_decay=None,
@@ -924,7 +725,7 @@ _CONFIGS = [
     #
     TrainConfig(
         name="pi0_libero",
-        model=pi0.Pi0Config(),
+        model=pi0_config.Pi0Config(),
         data=LeRobotLiberoDataConfig(
             repo_id="physical-intelligence/libero",
             assets=AssetsConfig(
@@ -938,7 +739,7 @@ _CONFIGS = [
     ),
     TrainConfig(
         name="pi0_libero_low_mem_finetune",
-        model=pi0.Pi0Config(paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"),
+        model=pi0_config.Pi0Config(paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"),
         data=LeRobotLiberoDataConfig(
             repo_id="physical-intelligence/libero",
             assets=AssetsConfig(
@@ -949,7 +750,7 @@ _CONFIGS = [
         ),
         weight_loader=weight_loaders.CheckpointWeightLoader("s3://openpi-assets/checkpoints/pi0_base/params"),
         num_train_steps=30_000,
-        freeze_filter=pi0.Pi0Config(
+        freeze_filter=pi0_config.Pi0Config(
             paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"
         ).get_freeze_filter(),
         ema_decay=None,
@@ -993,7 +794,7 @@ _CONFIGS = [
     #
     TrainConfig(
         name="pi0_aloha_pen_uncap",
-        model=pi0.Pi0Config(),
+        model=pi0_config.Pi0Config(),
         data=LeRobotAlohaDataConfig(
             repo_id="physical-intelligence/aloha_pen_uncap_diverse",
             assets=AssetsConfig(
@@ -1022,7 +823,7 @@ _CONFIGS = [
     ),
     TrainConfig(
         name="pi0_aloha_sim",
-        model=pi0.Pi0Config(),
+        model=pi0_config.Pi0Config(),
         data=LeRobotAlohaDataConfig(
             repo_id="lerobot/aloha_sim_transfer_cube_human",
             assets=AssetsConfig(
@@ -1042,7 +843,7 @@ _CONFIGS = [
         name="debug",
         data=FakeDataConfig(),
         batch_size=2,
-        model=pi0.Pi0Config(paligemma_variant="dummy", action_expert_variant="dummy"),
+        model=pi0_config.Pi0Config(paligemma_variant="dummy", action_expert_variant="dummy"),
         save_interval=100,
         overwrite=True,
         exp_name="debug",
@@ -1053,7 +854,7 @@ _CONFIGS = [
         name="debug_restore",
         data=FakeDataConfig(),
         batch_size=2,
-        model=pi0.Pi0Config(paligemma_variant="dummy", action_expert_variant="dummy"),
+        model=pi0_config.Pi0Config(paligemma_variant="dummy", action_expert_variant="dummy"),
         weight_loader=weight_loaders.CheckpointWeightLoader("./checkpoints/debug/debug/9/params"),
         overwrite=True,
         exp_name="debug",
@@ -1062,7 +863,7 @@ _CONFIGS = [
     ),
     TrainConfig(
         name="debug_pi05",
-        model=pi0.Pi0Config(pi05=True, paligemma_variant="dummy", action_expert_variant="dummy"),
+        model=pi0_config.Pi0Config(pi05=True, paligemma_variant="dummy", action_expert_variant="dummy"),
         data=FakeDataConfig(),
         batch_size=2,
         num_train_steps=10,

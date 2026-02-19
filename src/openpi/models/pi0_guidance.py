@@ -66,7 +66,7 @@ def posemb_sincos(
 
 
 @dataclasses.dataclass(frozen=True)
-class Pi0GuidanceConfig(_model.BaseModelConfig):
+class Pi0_GuidanceConfig(_model.BaseModelConfig):
     dtype: str = "bfloat16"
     paligemma_variant: _gemma.Variant = "gemma_2b"
     action_expert_variant: _gemma.Variant = "gemma_300m"
@@ -77,8 +77,7 @@ class Pi0GuidanceConfig(_model.BaseModelConfig):
     max_token_len: int = 48
 
     # Force guidance config
-    force_dim: int = 6
-    force_start_idx: int = 7  # Index in state where force data starts
+    force_dim: int = 12
 
     # LIMoE config
     num_experts: int = 4
@@ -90,8 +89,8 @@ class Pi0GuidanceConfig(_model.BaseModelConfig):
         return _model.ModelType.PI0
 
     @override
-    def create(self, rng: at.KeyArrayLike) -> "Pi0Guidance":
-        return Pi0Guidance(self, rngs=nnx.Rngs(rng))
+    def create(self, rng: at.KeyArrayLike) -> "Pi0_Guidance":
+        return Pi0_Guidance(self, rngs=nnx.Rngs(rng))
 
     @override
     def inputs_spec(self, *, batch_size: int = 1) -> tuple[_model.Observation, _model.Actions]:
@@ -111,6 +110,7 @@ class Pi0GuidanceConfig(_model.BaseModelConfig):
                     "right_wrist_0_rgb": image_mask_spec,
                 },
                 state=jax.ShapeDtypeStruct([batch_size, self.action_dim], jnp.float32),
+                effort=jax.ShapeDtypeStruct([batch_size, self.force_dim], jnp.float32),
                 tokenized_prompt=jax.ShapeDtypeStruct([batch_size, self.max_token_len], jnp.int32),
                 tokenized_prompt_mask=jax.ShapeDtypeStruct([batch_size, self.max_token_len], bool),
             )
@@ -150,8 +150,8 @@ class Pi0GuidanceConfig(_model.BaseModelConfig):
         return nnx.All(*filters)
 
 
-class Pi0Guidance(_model.BaseModel):
-    def __init__(self, config: Pi0GuidanceConfig, rngs: nnx.Rngs):
+class Pi0_Guidance(_model.BaseModel):
+    def __init__(self, config: Pi0_GuidanceConfig, rngs: nnx.Rngs):
         super().__init__(config.action_dim, config.action_horizon, config.max_token_len)
         self._config = config
         paligemma_config = _gemma.get_config(config.paligemma_variant)
@@ -272,9 +272,9 @@ class Pi0Guidance(_model.BaseModel):
         ar_mask = jnp.array(ar_mask)
 
         # extract force tokens for LIMoE
-        force_start = self._config.force_start_idx
-        force_end = force_start + self._config.force_dim
-        force_tokens = self.force_in_proj(obs.state[:, force_start:force_end])[:, None, :]
+        if obs.effort is None:
+            raise ValueError("Pi0_Guidance requires observation.effort for force guidance.")
+        force_tokens = self.force_in_proj(obs.effort[:, None, :])
 
         return tokens, input_mask, ar_mask, force_tokens
 

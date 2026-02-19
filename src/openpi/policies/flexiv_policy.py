@@ -11,6 +11,7 @@ def make_flexiv_example() -> dict:
     """Creates a random input example for the flexiv policy."""
     return {
         "observation.state": np.random.rand(16),
+        "observation.effort": np.random.rand(12),
         "observation.images.cam1": np.random.randint(256, size=(224, 224, 3), dtype=np.uint8),
         "observation.images.cam2": np.random.randint(256, size=(224, 224, 3), dtype=np.uint8),
         "observation.images.cam3": np.random.randint(256, size=(224, 224, 3), dtype=np.uint8),
@@ -69,6 +70,8 @@ class FlexivInputs(transforms.DataTransformFn):
                 "right_wrist_0_rgb": np.True_,
             },
         }
+        if "observation.effort" in data:
+            inputs["effort"] = np.asarray(data["observation.effort"])
 
         # Pad actions to the model action dimension. Keep this for your own dataset.
         # Actions are only available during training.
