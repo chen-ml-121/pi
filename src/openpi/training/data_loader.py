@@ -12,7 +12,7 @@ import numpy as np
 import torch
 from torch.utils.data import dataloader
 from multiprocessing.reduction import ForkingPickler
-from droid_rlds_dataset import DroidRldsDataset
+from openpi.training.droid_rlds_dataset import DroidRldsDataset
 
 import openpi.models.model as _model
 import openpi.training.config as _config

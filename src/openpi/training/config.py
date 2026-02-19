@@ -703,7 +703,7 @@ _CONFIGS = [
         ema_decay=None,
     ),
     TrainConfig(
-        name="pi05_flexiv_multitask",
+        name="pi05_flexiv_forcevla",
         model=pi0_guidance.Pi0_GuidanceConfig(pi05=True),
         data=FlexivDataConfig(
             repo_id="merged_data_0107_v3.0",
