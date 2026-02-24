@@ -359,8 +359,6 @@ def main(config: _config.TrainConfig):
     batch = next(data_iter)
     logging.info(f"Initialized data loader:\n{training_utils.array_tree_to_info(batch)}")
 
-    jax.experimental.multihost_utils.sync_global_devices("all_datasets_loaded")
-
     # ========== 6. 模型初始化（所有节点同时执行）==========
     logging.info("Initializing train state...")
     train_state, train_state_sharding = init_train_state(config, init_rng, mesh, resume=resuming)
@@ -369,9 +367,6 @@ def main(config: _config.TrainConfig):
 
     if resuming:
         train_state = _checkpoints.restore_state(checkpoint_manager, train_state, data_loader)
-
-    # 同步：确保所有节点都完成模型初始化
-    jax.experimental.multihost_utils.sync_global_devices("model_initialized")
 
     ptrain_step = jax.jit(
         functools.partial(train_step, config),
@@ -423,11 +418,9 @@ def main(config: _config.TrainConfig):
         
         # Checkpoint 保存
         if (step % config.save_interval == 0 and step > start_step) or step == config.num_train_steps - 1:
-            jax.experimental.multihost_utils.sync_global_devices("before_checkpoint")
-            if is_main:
-                logging.info(f"Saving checkpoint at step {step}...")
-                _checkpoints.save_state(checkpoint_manager, train_state, data_loader, step)
-            jax.experimental.multihost_utils.sync_global_devices("after_checkpoint")
+            logging.info(f"Saving checkpoint at step {step}...")
+            # 所有进程都调用 save，Orbax 内部会协调
+            _checkpoints.save_state(checkpoint_manager, train_state, data_loader, step)
 
     # ========== 8. 清理 ==========
     if is_main:
@@ -438,9 +431,6 @@ def main(config: _config.TrainConfig):
         
         # 清理信号文件
         cleanup_signal(data_ready_signal)
-
-    # 最终同步
-    jax.experimental.multihost_utils.sync_global_devices("training_complete")
     
     if distributed_initialized:
         logging.info("Shutting down distributed...")

@@ -6,10 +6,10 @@ source /robby/share/robbyvla/zhihuan/miniconda3/etc/profile.d/conda.sh
 conda activate openpi
 
 # JAX 分布式环境变量（使用官方标准名称）
-export JAX_PROCESS_COUNT=${NODE_SIZE}
-export JAX_PROCESS_INDEX=${NODE_RANK}
-export JAX_COORDINATOR_ADDRESS="${MASTER_IP}:${MASTER_PORT:-12345}"
-export JAX_DISTRIBUTED_TIMEOUT=1200
+export JAX_PROCESS_COUNT=${NODE_SIZE:-1}
+export JAX_PROCESS_INDEX=${NODE_RANK:-0}
+export JAX_COORDINATOR_ADDRESS=${MASTER_IP:-127.0.0.1}:${MASTER_PORT:-12345}
+export JAX_DISTRIBUTED_TIMEOUT=${JAX_DISTRIBUTED_TIMEOUT:-1200}
 
 export XLA_PYTHON_CLIENT_MEM_FRACTION=0.9
 export WANDB_MODE=offline
@@ -35,11 +35,11 @@ echo "======================"
 
 python /robby/share/robbyvla/zhihuan/code/openpi/scripts/train_multi_node.py \
   pi05_flexiv_multitask \
-  --exp-name=test \
-  --num_workers=16 \
-  --batch_size=512 \
-  --num_train_steps=31250 \
+  --exp-name=pi05_flexiv_v21_all_merged_0222 \
+  --num_workers=32 \
+  --batch_size=2048 \
+  --num_train_steps=17500 \
   --save_interval=1000 \
   --keep_period=5000 \
-  --fsdp_devices=1 \
+  --fsdp_devices=8 \
   --overwrite

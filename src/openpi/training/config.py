@@ -864,7 +864,7 @@ _CONFIGS = [
         name="pi05_flexiv_multitask",
         model=pi0_config.Pi0Config(pi05=True),
         data=FlexivDataConfig(
-            repo_id="flexiv_v2.1_cr_all_merged",
+            repo_id="flexiv_v2.1_all_merged",
             base_config=DataConfig(prompt_from_task=True),
             assets=AssetsConfig(
                 assets_dir=HF_LEROBOT_HOME,
@@ -872,10 +872,10 @@ _CONFIGS = [
             ),
         ),
         lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=1000,
+            warmup_steps=500,
             peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
+            decay_steps=17500,
+            decay_lr=5e-7,
         ),
         checkpoint_base_dir="/robby/share/robbyvla/zhihuan/ckpt/openpi",
         weight_loader=weight_loaders.CheckpointWeightLoader("/robby/share/robbyvla/zhihuan/cache/openpi/openpi-assets/checkpoints/pi05_base/params"),
