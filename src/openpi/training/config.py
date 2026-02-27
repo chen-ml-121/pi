@@ -10,6 +10,7 @@ from typing import Any, Literal, Protocol, TypeAlias
 
 import etils.epath as epath
 import flax.nnx as nnx
+import os
 from typing_extensions import override
 import tyro
 
@@ -36,6 +37,7 @@ from lerobot.constants import HF_LEROBOT_HOME
 ModelType: TypeAlias = _model.ModelType
 # Work around a tyro issue with using nnx.filterlib.Filter directly.
 Filter: TypeAlias = nnx.filterlib.Filter
+HF_LEROBOT_HOME = os.getenv("HF_LEROBOT_HOME", HF_LEROBOT_HOME)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -67,8 +69,11 @@ class AssetsConfig:
 
 @dataclasses.dataclass(frozen=True)
 class DataConfig:
-    # LeRobot repo id. If None, fake data will be created.
-    repo_id: str | None = None
+    # LeRobot repo id(s). If None, fake data will be created. When a sequence is provided,
+    # the data loader will concatenate samples from all listed repos.
+    repo_id: str | Sequence[str] | None = None
+    # Optional FPS override. If provided, will be used instead of the value from dataset metadata.
+    fps: float | None = None
     # Directory within the assets directory containing the data assets.
     asset_id: str | None = None
     # Contains precomputed normalization stats. If None, normalization will not be performed.
@@ -170,7 +175,7 @@ class ModelTransformFactory(GroupFactory):
 @dataclasses.dataclass(frozen=True)
 class DataConfigFactory(abc.ABC):
     # The LeRobot repo id.
-    repo_id: str = tyro.MISSING
+    repo_id: str | Sequence[str] = tyro.MISSING
     # Determines how the assets will be loaded.
     assets: AssetsConfig = dataclasses.field(default_factory=AssetsConfig)
     # Base config that will be updated by the factory.
@@ -864,11 +869,12 @@ _CONFIGS = [
         name="pi05_flexiv_multitask",
         model=pi0_config.Pi0Config(pi05=True),
         data=FlexivDataConfig(
-            repo_id="flexiv_v2.1_all_merged",
-            base_config=DataConfig(prompt_from_task=True),
+            repo_id=["stack_three_cubes", "put_chain_in_the_box_merged"],
+            # Let the loader use the dataset's native FPS (30fps in metadata) so delta_timestamps pass validation.
+            base_config=DataConfig(prompt_from_task=True, fps=20),
             assets=AssetsConfig(
                 assets_dir=HF_LEROBOT_HOME,
-                asset_id="flexiv_v2.1_all_merged/meta",
+                asset_id="bright_light_bulb/meta",
             ),
         ),
         lr_schedule=_optimizer.CosineDecaySchedule(
@@ -877,8 +883,8 @@ _CONFIGS = [
             decay_steps=17500,
             decay_lr=5e-7,
         ),
-        checkpoint_base_dir="/robby/share/robbyvla/zhihuan/ckpt/openpi",
-        weight_loader=weight_loaders.CheckpointWeightLoader("/robby/share/robbyvla/zhihuan/cache/openpi/openpi-assets/checkpoints/pi05_base/params"),
+        checkpoint_base_dir="/inspire/hdd/global_user/liuhairuo-253208120281/ckpt/openpi",
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
         # weight_loader=weight_loaders.CheckpointWeightLoader("/robby/share/robbyvla/zhihuan/model/openpi/paligemma/pt_224.npz"),
         log_interval=1,
         save_interval=1000,

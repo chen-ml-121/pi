@@ -25,16 +25,14 @@ import logging
 import platform
 import os
 import sys
-import time
 from typing import Any
-from pathlib import Path
 
 import etils.epath as epath
 import flax.nnx as nnx
 from flax.training import common_utils
 import flax.traverse_util as traverse_util
 import jax
-import jax.experimental
+import jax.experimental.multihost_utils as mh_utils
 import jax.numpy as jnp
 import numpy as np
 import optax
@@ -78,35 +76,6 @@ def maybe_initialize_distributed() -> bool:
 def is_main_process() -> bool:
     """Check if current process is the main process (process 0)."""
     return jax.process_index() == 0
-
-
-def wait_for_file(filepath, timeout: int = 600, poll_interval: float = 1.0):
-    """等待文件出现"""
-    filepath = Path(filepath)
-    start = time.time()
-    logging.info(f"Waiting for file: {filepath}")
-    while not filepath.exists():
-        if time.time() - start > timeout:
-            raise TimeoutError(f"Timeout waiting for {filepath}")
-        time.sleep(poll_interval)
-    logging.info(f"File found: {filepath}")
-
-
-def signal_ready(filepath):
-    """创建信号文件"""
-    filepath = Path(filepath)
-    filepath.write_text("ready")
-    logging.info(f"Signal created: {filepath}")
-
-
-def cleanup_signal(filepath):
-    """清理信号文件"""
-    filepath = Path(filepath)
-    if filepath.exists():
-        try:
-            filepath.unlink()
-        except Exception:
-            pass
 
 
 def init_logging():
@@ -308,14 +277,6 @@ def main(config: _config.TrainConfig):
     replicated_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
 
     # ========== 3. Checkpoint 目录初始化 ==========
-    # 信号文件放在共享目录
-    signal_dir = Path("/robby/share/robbyvla/zhihuan/tmp")
-    signal_dir.mkdir(parents=True, exist_ok=True)
-
-    data_ready_signal = signal_dir / f".data_ready_{config.exp_name}"
-
-    logging.info(f"Signal dir: {signal_dir}")
-
     # 所有节点都执行 checkpoint 初始化
     checkpoint_manager, resuming = _checkpoints.initialize_checkpoint_dir(
         config.checkpoint_dir,
@@ -329,30 +290,19 @@ def main(config: _config.TrainConfig):
     init_wandb(config, resuming=resuming, enabled=(config.wandb_enabled and is_main))
 
     # ========== 5. 数据加载 ==========
-    if is_main:
-        cleanup_signal(data_ready_signal)
+    logging.info("Creating data loader (all hosts)...")
+    # Ensure all hosts start data loading together (JAX-provided barrier)
+    mh_utils.sync_global_devices("before_data_loader")
 
-    logging.info("Creating data loader...")
+    data_loader = _data_loader.create_data_loader(
+        config,
+        sharding=data_sharding,
+        shuffle=True,
+    )
 
-    if is_main:
-        logging.info("Main process: Loading dataset (may create cache)...")
-        data_loader = _data_loader.create_data_loader(
-            config,
-            sharding=data_sharding,
-            shuffle=True,
-        )
-        logging.info("Main process: Dataset loaded successfully")
-        signal_ready(data_ready_signal)
-    else:
-        logging.info("Worker process: Waiting for main process to prepare dataset cache...")
-        wait_for_file(data_ready_signal)
-        logging.info("Worker process: Loading dataset from cache...")
-        data_loader = _data_loader.create_data_loader(
-            config,
-            sharding=data_sharding,
-            shuffle=True,
-        )
-        logging.info("Worker process: Dataset loaded successfully")
+    # Barrier to make sure caches/downloads complete across hosts
+    mh_utils.sync_global_devices("after_data_loader")
+    logging.info("Data loader ready on this host")
 
     # 创建迭代器并获取第一个 batch
     data_iter = iter(data_loader)
@@ -428,9 +378,6 @@ def main(config: _config.TrainConfig):
             pbar.close()
         logging.info("Waiting for checkpoint manager to finish...")
         checkpoint_manager.wait_until_finished()
-        
-        # 清理信号文件
-        cleanup_signal(data_ready_signal)
     
     if distributed_initialized:
         logging.info("Shutting down distributed...")

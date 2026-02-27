@@ -63,7 +63,7 @@ def test_with_fake_dataset():
 
 
 def test_with_real_dataset():
-    config = _config.get_config("pi0_aloha_sim")
+    config = _config.get_config("pi05_flexiv_multitask")
     config = dataclasses.replace(config, batch_size=4)
 
     loader = _data_loader.create_data_loader(
@@ -82,3 +82,7 @@ def test_with_real_dataset():
 
     for _, actions in batches:
         assert actions.shape == (config.batch_size, config.model.action_horizon, config.model.action_dim)
+
+
+if __name__ == "__main__":
+    test_with_real_dataset()

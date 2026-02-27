@@ -138,63 +138,85 @@ class FakeDataset(Dataset):
         return self._num_samples
 
 
-def create_torch_dataset(
-    data_config: _config.DataConfig, action_horizon: int, model_config: _model.BaseModelConfig
-) -> Dataset:
-    """Create a dataset for training."""
-    repo_id = data_config.repo_id
-    if repo_id is None:
-        raise ValueError("Repo ID is not set. Cannot create dataset.")
-    if repo_id == "fake":
-        return FakeDataset(model_config, num_samples=1024)
+class ConcatDataset(Dataset):
+    """Simple concatenation wrapper that stays picklable for multiprocessing workers."""
 
-    # dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id)
-    # dataset = lerobot_dataset.LeRobotDataset(
-    #     data_config.repo_id,
-    #     delta_timestamps={
-    #         key: [t / dataset_meta.fps for t in range(action_horizon)] for key in data_config.action_sequence_keys
-    #     },
-    # )
-    
+    def __init__(self, datasets: list[Dataset]):
+        self.datasets = datasets
+        self.cum_sizes: list[int] = []
+        total = 0
+        for ds in datasets:
+            total += len(ds)
+            self.cum_sizes.append(total)
+
+    def __len__(self):
+        return self.cum_sizes[-1] if self.cum_sizes else 0
+
+    def __getitem__(self, index: SupportsIndex):
+        idx = int(index)
+        for ds_idx, cum_size in enumerate(self.cum_sizes):
+            if idx < cum_size:
+                prev_cum = 0 if ds_idx == 0 else self.cum_sizes[ds_idx - 1]
+                return self.datasets[ds_idx][idx - prev_cum]
+        raise IndexError(idx)
+
+
+def _build_single_dataset(repo_id: str, data_config: _config.DataConfig, action_horizon: int) -> Dataset:
     import json
     from pathlib import Path
     from lerobot.constants import HF_LEROBOT_HOME
 
     def load_excluded_episodes_from_jsonl(jsonl_path: str | Path) -> set[int]:
-        """从 JSONL 文件加载要排除的 episode indices"""
         excluded = set()
+        if not Path(jsonl_path).exists():
+            return excluded
         with open(jsonl_path, "r") as f:
             for line in f:
                 line = line.strip()
                 if line:
                     item = json.loads(line)
-                    excluded.add(item["episode_index"])
+                    excluded.add(item.get("episode_index"))
         return excluded
 
-    def get_valid_episodes(
-        dataset_meta: lerobot_dataset.LeRobotDatasetMetadata,
-        excluded_jsonl: str | Path | None = None,
-    ) -> list[int]:
-        """获取有效的 episode 列表"""
+    def get_valid_episodes(dataset_meta: lerobot_dataset.LeRobotDatasetMetadata, excluded_jsonl: str | Path | None = None) -> list[int]:
         all_episodes = set(range(dataset_meta.total_episodes))
         excluded = load_excluded_episodes_from_jsonl(excluded_jsonl) if excluded_jsonl else set()
         valid_episodes = sorted(all_episodes - excluded)
-        print(f"总 episodes: {dataset_meta.total_episodes}, 排除: {len(excluded)}, 有效: {len(valid_episodes)}")
-        
+        logging.info(
+            "Dataset %s: total=%d, excluded=%d, used=%d",
+            repo_id,
+            dataset_meta.total_episodes,
+            len(excluded),
+            len(valid_episodes),
+        )
         return valid_episodes
 
-    # 使用
-    dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(data_config.repo_id)
+    dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id)
+    valid_episodes = get_valid_episodes(dataset_meta, excluded_jsonl=HF_LEROBOT_HOME / repo_id / "meta" / "quality_check.jsonl")
+    
+    downsample_factor = 1
+    if hasattr(data_config, "fps") and data_config.fps is not None:
+        downsample_factor = int(dataset_meta.fps / data_config.fps)
 
-    valid_episodes = get_valid_episodes(
-        dataset_meta,
-        excluded_jsonl=HF_LEROBOT_HOME / repo_id / "meta" / "quality_check.jsonl"
-    )
+        if dataset_meta.fps % data_config.fps != 0:
+            logging.warning(
+                "Original FPS %s is not evenly divisible by target FPS %s",
+                dataset_meta.fps,
+                data_config.fps,
+            )
+
+        logging.info(
+            "Downsampling from %s FPS to %s FPS (factor: %s)",
+            dataset_meta.fps,
+            data_config.fps,
+            downsample_factor,
+        )
 
     dataset = lerobot_dataset.LeRobotDataset(
-        data_config.repo_id,
+        repo_id,
         delta_timestamps={
-            key: [t / dataset_meta.fps for t in range(action_horizon)]
+            key: [t / dataset_meta.fps * downsample_factor
+                 for t in range(0, action_horizon * downsample_factor, downsample_factor)]
             for key in data_config.action_sequence_keys
         },
         episodes=valid_episodes,
@@ -202,8 +224,32 @@ def create_torch_dataset(
 
     if data_config.prompt_from_task:
         dataset = TransformedDataset(dataset, [_transforms.PromptFromLeRobotTask(dataset_meta.tasks)])
-
     return dataset
+
+
+def create_torch_dataset(
+    data_config: _config.DataConfig, action_horizon: int, model_config: _model.BaseModelConfig
+) -> Dataset:
+    """Create a dataset for training.
+
+    Supports a single repo_id or a sequence of repo_ids. Multiple repos are concatenated.
+    """
+    repo_id = data_config.repo_id
+    if repo_id is None:
+        raise ValueError("Repo ID is not set. Cannot create dataset.")
+    if repo_id == "fake":
+        return FakeDataset(model_config, num_samples=1024)
+
+    # Normalize to list for unified handling.
+    repo_ids: list[str] = list(repo_id) if isinstance(repo_id, Sequence) and not isinstance(repo_id, (str, bytes)) else [repo_id]
+
+    datasets = [_build_single_dataset(rid, data_config, action_horizon) for rid in repo_ids]
+
+    if len(datasets) == 1:
+        return datasets[0]
+
+    # Concatenate multiple datasets into a simple list-like wrapper.
+    return ConcatDataset(datasets)
 
 
 def create_rlds_dataset(
