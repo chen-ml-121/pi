@@ -194,31 +194,47 @@ def _build_single_dataset(repo_id: str, data_config: _config.DataConfig, action_
     dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id)
     valid_episodes = get_valid_episodes(dataset_meta, excluded_jsonl=HF_LEROBOT_HOME / repo_id / "meta" / "quality_check.jsonl")
     
-    downsample_factor = 1
+    downsample_factor = 1.0
     if hasattr(data_config, "fps") and data_config.fps is not None:
-        downsample_factor = int(dataset_meta.fps / data_config.fps)
-
-        if dataset_meta.fps % data_config.fps != 0:
-            logging.warning(
-                "Original FPS %s is not evenly divisible by target FPS %s",
-                dataset_meta.fps,
-                data_config.fps,
-            )
+        downsample_factor = dataset_meta.fps / float(data_config.fps)
 
         logging.info(
-            "Downsampling from %s FPS to %s FPS (factor: %s)",
+            "Resampling timestamps from %s FPS to %s FPS (ratio: %.6f)",
             dataset_meta.fps,
             data_config.fps,
             downsample_factor,
         )
 
+    # LeRobot requires delta_timestamps to align to the dataset's native time grid
+    # (multiples of 1 / dataset_meta.fps). When the desired training fps differs
+    # from the recorded dataset fps, project the target step spacing onto that grid
+    # to avoid tolerance errors during dataset construction.
+    if getattr(data_config, "fps", None):
+        target_fps = float(data_config.fps)
+        src_fps = float(dataset_meta.fps)
+
+        if abs(target_fps - src_fps) > 1e-6:
+            frame_steps = [round(i * src_fps / target_fps) for i in range(action_horizon)]
+            delta_timestamps = {
+                key: [fs / src_fps for fs in frame_steps]
+                for key in data_config.action_sequence_keys
+            }
+        else:
+            target_dt = 1.0 / target_fps
+            delta_timestamps = {
+                key: [i * target_dt for i in range(action_horizon)]
+                for key in data_config.action_sequence_keys
+            }
+    else:
+        target_dt = 1.0 / dataset_meta.fps
+        delta_timestamps = {
+            key: [i * target_dt for i in range(action_horizon)]
+            for key in data_config.action_sequence_keys
+        }
+
     dataset = lerobot_dataset.LeRobotDataset(
         repo_id,
-        delta_timestamps={
-            key: [t / dataset_meta.fps * downsample_factor
-                 for t in range(0, action_horizon * downsample_factor, downsample_factor)]
-            for key in data_config.action_sequence_keys
-        },
+        delta_timestamps=delta_timestamps,
         episodes=valid_episodes,
     )
 

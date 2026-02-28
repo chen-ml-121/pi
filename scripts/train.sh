@@ -27,14 +27,12 @@ export USE_TORCH=0
 export USE_JAX=1
 
 # NCCL 配置
-export NCCL_IB_DISABLE=0 
-export NCCL_SOCKET_IFNAME=bond0
-export NCCL_NET_GDR_LEVEL=2
-export NCCL_TIMEOUT=3600
-export NCCL_ASYNC_ERROR_HANDLING=1
 export NCCL_DEBUG=WARN
-export NCCL_IB_HCA=mlx5
-export NCCL_IB_GID_INDEX=3
+export NCCL_ASYNC_ERROR_HANDLING=1
+# export NCCL_IB_DISABLE=0 
+# export NCCL_SOCKET_IFNAME=bond0
+# export NCCL_NET_GDR_LEVEL=2
+# export NCCL_TIMEOUT=3600
 
 ulimit -n 1000000
 
@@ -53,7 +51,7 @@ echo "=========================="
 
 export HF_LEROBOT_HOME=/inspire/hdd/global_user/liuhairuo-253208120281/cache/huggingface/lerobot
 export CACHE_ROOT=/inspire/hdd/global_user/liuhairuo-253208120281/cache
-export WANDB_DIR=${CACHE_ROOT}/wandb/${NODE_ID}
+export WANDB_DIR=${CACHE_ROOT}/wandb
 export OPENPI_DATA_HOME=${CACHE_ROOT}/openpi
 
 which python
@@ -61,11 +59,11 @@ which python
 # 运行训练
 python /inspire/hdd/global_user/liuhairuo-253208120281/pi0_maniskill_qinglong_flexiv/scripts/train_multi_node.py \
   pi05_flexiv_multitask \
-  --exp-name=test \
-  --num_workers=1 \
-  --batch_size=32 \
-  --num_train_steps=10 \
+  --exp-name=pi05_flexiv_all_fps_10_0228 \
+  --num_workers=32 \
+  --batch_size=2048 \
+  --num_train_steps=17500 \
   --save_interval=1000 \
   --keep_period=5000 \
-  --fsdp_devices=1 \
+  --fsdp_devices=8 \
   --overwrite

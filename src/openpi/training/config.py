@@ -869,12 +869,11 @@ _CONFIGS = [
         name="pi05_flexiv_multitask",
         model=pi0_config.Pi0Config(pi05=True),
         data=FlexivDataConfig(
-            repo_id=["stack_three_cubes", "put_chain_in_the_box_merged"],
-            # Let the loader use the dataset's native FPS (30fps in metadata) so delta_timestamps pass validation.
-            base_config=DataConfig(prompt_from_task=True, fps=20),
+            repo_id=["bright_light_bulb", "cleaning_and_wiping", "electric_valve_switch", "flip_small_box", "fold_three_bowls", "insert_memory_module", "insert_phone_plug_merged", "lift_box_high", "peel_the_cucumber", "pour_salt_into_the_bowl", "pour_tea_into_cup_merged", "power_strip_switch", "put_chain_in_the_box_merged", "put_vegetables_into_basket", "stack_three_cubes", "stamp_a_seal", "take_apart_lego", "take_out_the_rubbish", "unlock_the_lock", "whiteboard_cleaning"],
+            base_config=DataConfig(prompt_from_task=True, fps=10),
             assets=AssetsConfig(
-                assets_dir=HF_LEROBOT_HOME,
-                asset_id="bright_light_bulb/meta",
+                assets_dir="/inspire/hdd/global_user/liuhairuo-253208120281/cache/openpi/openpi-assets/checkpoints/pi05_base/assets",
+                asset_id="flexiv",
             ),
         ),
         lr_schedule=_optimizer.CosineDecaySchedule(
