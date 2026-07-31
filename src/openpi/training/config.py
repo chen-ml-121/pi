@@ -21,7 +21,9 @@ import openpi.policies.aloha_policy as aloha_policy
 import openpi.policies.droid_policy as droid_policy
 import openpi.policies.libero_policy as libero_policy
 import openpi.policies.franka_policy as franka_policy
+import openpi.policies.franka_dual_policy as franka_dual_policy
 import openpi.policies.flexiv_policy as flexiv_policy
+import openpi.policies.stellar_policy as stellar_policy
 import openpi.shared.download as _download
 import openpi.shared.normalize as _normalize
 import openpi.training.droid_rlds_dataset as droid_rlds_dataset
@@ -521,6 +523,123 @@ class FlexivDataConfig(DataConfigFactory):
 
 
 @dataclasses.dataclass(frozen=True)
+class FrankaDualDataConfig(DataConfigFactory):
+    """
+    Config for the dual-arm (bimanual) franka with a three-camera setup.
+
+    This mirrors ``FlexivDataConfig``: the state/action are 16-dim
+    ([left_arm(7)+left_gripper(1), right_arm(7)+right_gripper(1)]) and there are three
+    cameras. The only difference from flexiv is the camera key names produced by the
+    data conversion (``left_camera`` / ``middle_zed`` / ``right_camera``), which the
+    repack transform below maps onto the generic ``cam1``/``cam2``/``cam3`` keys that the
+    policy transforms consume.
+    """
+
+    extra_delta_transform: bool = True
+    action_sequence_keys: Sequence[str] = ("action",)
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        # The repack transform maps the dataset's camera keys onto the generic keys the
+        # policy transforms expect. cam1 -> third-person (middle zed), cam2 -> left wrist,
+        # cam3 -> right wrist.
+        # cam1 (middle zed / third-person) is disabled -- we train without the middle view,
+        # so it is not remapped here and never reaches the policy transforms.
+        repack_transform = _transforms.Group(
+            inputs=[
+                _transforms.RepackTransform(
+                    {
+                        # "observation.images.cam1": "observation.images.middle_zed",
+                        "observation.images.cam2": "observation.images.left_camera",
+                        "observation.images.cam3": "observation.images.right_camera",
+                        "observation.state": "observation.state",
+                        "actions": "action",
+                        "prompt": "prompt",
+                    }
+                )
+            ]
+        )
+
+        data_transforms = _transforms.Group(
+            inputs=[franka_dual_policy.FrankaDualInputs(model_type=model_config.model_type)],
+            outputs=[franka_dual_policy.FrankaDualOutputs()],
+        )
+
+        # The dual-arm franka actions are absolute joint positions, so we convert the joint
+        # dimensions to deltas (relative to the first state in the chunk) while keeping the
+        # gripper dimensions absolute. Layout is [7 joints, 1 gripper, 7 joints, 1 gripper].
+        if self.extra_delta_transform:
+            delta_action_mask = _transforms.make_bool_mask(7, -1, 7, -1)
+            data_transforms = data_transforms.push(
+                inputs=[_transforms.DeltaActions(delta_action_mask)],
+                outputs=[_transforms.AbsoluteActions(delta_action_mask)],
+            )
+
+        model_transforms = ModelTransformFactory()(model_config)
+
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            repack_transforms=repack_transform,
+            data_transforms=data_transforms,
+            model_transforms=model_transforms,
+            action_sequence_keys=self.action_sequence_keys,
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class StellarDataConfig(DataConfigFactory):
+    """
+    Config for the STELLAR handheld-gripper capture (FastUMI rig), a single-camera single-arm dataset.
+
+    State/action are 8-dim ([xyz(3), quaternion wxyz(4), gripper(1)]), i.e. one arm of the 16-dim EEF layout ``FrankaDualDataConfig`` uses, and there is a single wrist camera (``left_wrist_cam``) which the repack transform below maps onto the generic ``cam1`` key that the policy transforms consume.
+    """
+
+    extra_delta_transform: bool = True
+    action_sequence_keys: Sequence[str] = ("action",)
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        # The repack transform maps the dataset's single camera key onto the generic key the policy transforms expect.
+        repack_transform = _transforms.Group(
+            inputs=[
+                _transforms.RepackTransform(
+                    {
+                        "observation.images.cam1": "observation.images.left_wrist_cam",
+                        "observation.state": "observation.state",
+                        "actions": "action",
+                        "prompt": "prompt",
+                    }
+                )
+            ]
+        )
+
+        data_transforms = _transforms.Group(
+            inputs=[stellar_policy.StellarInputs(model_type=model_config.model_type)],
+            outputs=[stellar_policy.StellarOutputs()],
+        )
+
+        # The dataset stores absolute poses (SLAM poses re-anchored to each episode's frame 0) and ``action[t] = state[t+1]``, so convert the pose dimensions to deltas against the chunk's first state while keeping the gripper opening absolute.
+        # Layout is [xyz(3) + quat(4), gripper(1)].
+        # The quaternion delta is the same plain subtraction the other EEF configs here use, not a rotation composition; consecutive 60fps frames rotate by well under a degree, so it stays in the linear regime.
+        if self.extra_delta_transform:
+            delta_action_mask = _transforms.make_bool_mask(7, -1)
+            data_transforms = data_transforms.push(
+                inputs=[_transforms.DeltaActions(delta_action_mask)],
+                outputs=[_transforms.AbsoluteActions(delta_action_mask)],
+            )
+
+        model_transforms = ModelTransformFactory()(model_config)
+
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            repack_transforms=repack_transform,
+            data_transforms=data_transforms,
+            model_transforms=model_transforms,
+            action_sequence_keys=self.action_sequence_keys,
+        )
+
+
+@dataclasses.dataclass(frozen=True)
 class RLDSDroidDataConfig(DataConfigFactory):
     """
     Config for training on DROID, using RLDS data format (for efficient training on larger datasets).
@@ -859,6 +978,42 @@ _CONFIGS = [
         num_train_steps=2000,
         batch_size=256,
         num_workers=16
+    ),
+    # Dual-arm (bimanual) franka, three-camera setup. Mirrors ``pi05_flexiv`` but reads the
+    # already-converted LeRobot dataset at ``franka_dual_v21/arrange_vegetables`` (16-dim
+    # state/action, cameras left_camera / middle_zed / right_camera).
+    TrainConfig(
+        name="pi05_franka_dual",
+        model=pi0_config.Pi0Config(pi05=True),
+        data=FrankaDualDataConfig(
+            repo_id="franka_dual_umi_new_v21/arrange_the_fruits_new_new",
+            # repo_id="franka_dual_v21/arrange_vegetables_new",
+            base_config=DataConfig(prompt_from_task=True),
+            # Disabled so training normalizes *raw* (absolute) actions, matching the
+            # pre-computed norm_stats.json (derived from the LeRobot stats.json, which is
+            # over raw actions). If you turn this back on, you must recompute norm stats
+            # via scripts/compute_norm_stats.py (delta actions have a different range).
+            extra_delta_transform=False,
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        # Default (2) starves the GPUs on this 128-core box: mp4 decode can't keep up and utilization sawtooths. 32 workers (~8 per 4090) saturates them.
+        num_workers=32,
+    ),
+    # Single-arm STELLAR handheld-gripper capture (FastUMI rig), one wrist camera, 8-dim EEF state/action.
+    # Reads the LeRobot v2.1 dataset at ``data/stellar_v21/Stacked_squares_of_the_same_color`` (100 episodes / 134k frames @ 60fps), so HF_LEROBOT_HOME has to point at that ``data`` root -- scripts/train_stellar.sh and scripts/compute_norm_stats_stellar.sh both set it.
+    TrainConfig(
+        name="pi05_stellar",
+        # action_horizon defaults to 50, which at the dataset's native 60fps is a 0.83s chunk.
+        model=pi0_config.Pi0Config(pi05=True),
+        data=StellarDataConfig(
+            repo_id="stellar_v21/Stacked_squares_of_the_same_color",
+            base_config=DataConfig(prompt_from_task=True),
+            # Delta actions, so the norm stats have to come from scripts/compute_norm_stats.py (the LeRobot stats.json is over raw absolute poses and does not apply here).
+            extra_delta_transform=True,
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        # Same reasoning as pi05_franka_dual: the default (2) starves the GPUs on this 128-core box.
+        num_workers=32,
     ),
     TrainConfig(
         # Change the name to reflect your model and dataset.

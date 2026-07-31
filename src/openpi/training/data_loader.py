@@ -166,7 +166,11 @@ def create_torch_dataset(
     ) -> list[int]:
         """获取有效的 episode 列表"""
         all_episodes = set(range(dataset_meta.total_episodes))
-        excluded = load_excluded_episodes_from_jsonl(excluded_jsonl) if excluded_jsonl else set()
+        # quality_check.jsonl is optional; datasets without one simply exclude nothing.
+        if excluded_jsonl and Path(excluded_jsonl).exists():
+            excluded = load_excluded_episodes_from_jsonl(excluded_jsonl)
+        else:
+            excluded = set()
         valid_episodes = sorted(all_episodes - excluded)
         print(f"总 episodes: {dataset_meta.total_episodes}, 排除: {len(excluded)}, 有效: {len(valid_episodes)}")
         
@@ -177,7 +181,7 @@ def create_torch_dataset(
 
     valid_episodes = get_valid_episodes(
         dataset_meta,
-        excluded_jsonl=HF_LEROBOT_HOME / repo_id / "meta" / "quality_check.jsonl"
+        excluded_jsonl=HF_LEROBOT_HOME / repo_id / "meta" / "filter.jsonl"
     )
 
     dataset = lerobot_dataset.LeRobotDataset(
