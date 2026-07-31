@@ -39,6 +39,38 @@ SAVE_INTERVAL=${SAVE_INTERVAL:-1000}
 # count to fully shard the model within the JAX mesh.
 FSDP_DEVICES=${FSDP_DEVICES:-1}
 
+# ---- multi-node ----------------------------------------------------------------
+# JAX runs one process per *node* (not per GPU), and that process owns all of the
+# node's GPUs -- so this script is launched once per node, unlike torchrun. The
+# launcher's PET_* variables provide the topology; NNODES/NODE_RANK/MASTER_* can be
+# set by hand to override (e.g. NNODES=2 NODE_RANK=1 MASTER_ADDR=<node0>).
+NNODES=${NNODES:-${PET_NNODES:-1}}
+NODE_RANK=${NODE_RANK:-${PET_NODE_RANK:-0}}
+MASTER_ADDR=${MASTER_ADDR:-${PET_MASTER_ADDR:-127.0.0.1}}
+MASTER_PORT=${MASTER_PORT:-${PET_MASTER_PORT:-23456}}
+
+# train.py reads these; with JAX_PROCESS_COUNT=1 it stays a plain single-host run.
+export JAX_PROCESS_COUNT=${NNODES}
+export JAX_PROCESS_INDEX=${NODE_RANK}
+export JAX_COORDINATOR_ADDRESS=${MASTER_ADDR}:${MASTER_PORT}
+# Model init and the first dataset scan can easily exceed the 300s default before the
+# hosts meet at the first barrier.
+export JAX_DISTRIBUTED_TIMEOUT=${JAX_DISTRIBUTED_TIMEOUT:-1200}
+
+export NCCL_DEBUG=${NCCL_DEBUG:-WARN}
+export NCCL_ASYNC_ERROR_HANDLING=${NCCL_ASYNC_ERROR_HANDLING:-1}
+# If cross-node collectives hang or fall back to TCP, pin the fabric explicitly, e.g.
+#   NCCL_SOCKET_IFNAME=bond0 NCCL_IB_DISABLE=0 NCCL_NET_GDR_LEVEL=2
+
+# Many dataloader workers x many open video shards; raise the fd limit as far as the
+# hard limit allows (best effort -- not permitted in every container).
+ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
+
+# A crashing JAX process dumps a core as large as its memory footprint (20-30 GB each),
+# and a multi-node failure crashes every node at once -- that fills the shared
+# filesystem fast. Set CORE_LIMIT=unlimited to keep cores for debugging.
+ulimit -c "${CORE_LIMIT:-0}" 2>/dev/null || true
+
 # --overwrite by default (matches the old single-GPU script); OVERWRITE=false to keep,
 # RESUME=true to continue from the latest checkpoint.
 RESUME=${RESUME:-false}
@@ -49,6 +81,7 @@ RUN_FLAGS=()
 echo "PI05 franka_dual JAX training"
 echo "  CONFIG=$CONFIG EXP_NAME=$EXP_NAME"
 echo "  BATCH_SIZE=$BATCH_SIZE NUM_STEPS=$NUM_STEPS SAVE_INTERVAL=$SAVE_INTERVAL FSDP_DEVICES=$FSDP_DEVICES"
+echo "  NNODES=$NNODES NODE_RANK=$NODE_RANK COORDINATOR=$JAX_COORDINATOR_ADDRESS HOST=$(hostname)"
 echo "  PYTHON=$PYTHON"
 echo
 

@@ -8,6 +8,8 @@ from typing import Protocol
 
 from etils import epath
 import jax
+import jax.experimental.multihost_utils as multihost_utils
+import numpy as np
 import orbax.checkpoint as ocp
 import orbax.checkpoint.future as future
 
@@ -21,12 +23,21 @@ def initialize_checkpoint_dir(
     checkpoint_dir: epath.Path | str, *, keep_period: int | None, overwrite: bool, resume: bool
 ) -> tuple[ocp.CheckpointManager, bool]:
     checkpoint_dir = epath.Path(checkpoint_dir).resolve()
+    # In a multi-host run every process needs its own CheckpointManager (saving is collective),
+    # but only process 0 may mutate the directory -- concurrent rmtree/mkdir on a shared
+    # filesystem races. Every process still evaluates the *validation* below, so a bad
+    # overwrite/resume combination raises everywhere instead of hanging the other hosts on the
+    # barrier.
+    multihost = jax.process_count() > 1
+    is_primary = jax.process_index() == 0
+
     resuming = False
     if checkpoint_dir.exists():
         if overwrite:
-            checkpoint_dir.rmtree()
-            checkpoint_dir.mkdir(parents=True, exist_ok=True)
-            logging.info(f"Wiped checkpoint directory {checkpoint_dir}")
+            if is_primary:
+                checkpoint_dir.rmtree()
+                checkpoint_dir.mkdir(parents=True, exist_ok=True)
+                logging.info(f"Wiped checkpoint directory {checkpoint_dir}")
         elif resume:
             resuming = True
         else:
@@ -35,7 +46,13 @@ def initialize_checkpoint_dir(
                 "to indicate how to handle it."
             )
 
-    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    if is_primary:
+        checkpoint_dir.mkdir(parents=True, exist_ok=True)
+
+    if multihost:
+        # Non-primary hosts must not construct the manager (or read all_steps below) until the
+        # directory is in its final state.
+        multihost_utils.sync_global_devices("initialize_checkpoint_dir")
 
     mngr = ocp.CheckpointManager(
         checkpoint_dir,
@@ -58,6 +75,12 @@ def initialize_checkpoint_dir(
     if resuming and tuple(mngr.all_steps()) in [(), (0,)]:
         logging.info("Checkpoint directory exists, but does not contain any checkpoints. Aborting resume.")
         resuming = False
+
+    if multihost:
+        # All hosts read the same shared filesystem, so they should already agree; broadcasting
+        # process 0's verdict guards against stale metadata caches making one host restore while
+        # the others initialize from scratch (which would deadlock in the collective restore).
+        resuming = bool(multihost_utils.broadcast_one_to_all(np.asarray(resuming)))
 
     return mngr, resuming
 

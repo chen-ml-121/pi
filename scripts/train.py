@@ -1,6 +1,22 @@
+"""Training entrypoint. Handles both single-host and multi-host (multi-node) JAX runs.
+
+Multi-host is driven entirely by environment variables, so the command line is identical on
+every node -- see scripts/train.sh, which derives them from the launcher's PET_* variables:
+
+    JAX_COORDINATOR_ADDRESS=<node0-host>:<port>   # same value on every node
+    JAX_PROCESS_COUNT=<number of nodes>
+    JAX_PROCESS_INDEX=<this node's rank>
+
+With JAX_PROCESS_COUNT unset (or 1) this is an ordinary single-host run and nothing below
+changes. In a multi-host run there is one process per node owning all of that node's GPUs; the
+global batch is split across hosts by the data loader, and only process 0 performs side effects
+(wandb, progress bar) while checkpoint saving stays collective across all hosts.
+"""
+
 import dataclasses
 import functools
 import logging
+import os
 import platform
 from typing import Any
 
@@ -10,6 +26,7 @@ from flax.training import common_utils
 import flax.traverse_util as traverse_util
 import jax
 import jax.experimental
+import jax.experimental.multihost_utils as multihost_utils
 import jax.numpy as jnp
 import numpy as np
 import optax
@@ -28,13 +45,54 @@ import openpi.training.utils as training_utils
 import openpi.training.weight_loaders as _weight_loaders
 
 
+def maybe_initialize_distributed() -> bool:
+    """Bring up JAX distributed if the launcher asked for more than one process.
+
+    Must run before anything touches a JAX device: `jax.distributed.initialize` has to be the
+    first thing to claim the backend, and `jax.process_index()` returns 0 everywhere until it
+    has, which would make every node think it is the main one.
+    """
+    coordinator = os.environ.get("JAX_COORDINATOR_ADDRESS")
+    process_count = int(os.environ.get("JAX_PROCESS_COUNT", "1"))
+    process_index = int(os.environ.get("JAX_PROCESS_INDEX", "0"))
+
+    if process_count <= 1:
+        return False
+    if not coordinator:
+        raise ValueError(
+            f"JAX_PROCESS_COUNT={process_count} requests a multi-host run but JAX_COORDINATOR_ADDRESS is not set."
+        )
+
+    jax.distributed.initialize(
+        coordinator_address=coordinator,
+        num_processes=process_count,
+        process_id=process_index,
+    )
+    return True
+
+
+def is_main_process() -> bool:
+    """Whether this process should perform side effects (wandb, progress bar, logs)."""
+    return jax.process_index() == 0
+
+
+def sync(name: str) -> None:
+    """Barrier across hosts. No-op for single-host runs."""
+    if jax.process_count() > 1:
+        multihost_utils.sync_global_devices(name)
+
+
 def init_logging():
     """Custom logging format for better readability."""
     level_mapping = {"DEBUG": "D", "INFO": "I", "WARNING": "W", "ERROR": "E", "CRITICAL": "C"}
+    # Tag every line with the host rank so interleaved multi-node logs stay readable.
+    prefix = f"[P{jax.process_index()}] " if jax.process_count() > 1 else ""
 
     class CustomFormatter(logging.Formatter):
         def format(self, record):
             record.levelname = level_mapping.get(record.levelname, record.levelname)
+            if prefix:
+                record.msg = f"{prefix}{record.msg}"
             return super().format(record)
 
     formatter = CustomFormatter(
@@ -44,6 +102,10 @@ def init_logging():
 
     logger = logging.getLogger()
     logger.setLevel(logging.INFO)
+    if not logger.handlers:
+        # jax.distributed.initialize() may have already configured the root logger; if not,
+        # there is no handler to reformat, so add one.
+        logger.addHandler(logging.StreamHandler())
     logger.handlers[0].setFormatter(formatter)
 
 
@@ -68,6 +130,21 @@ def init_wandb(config: _config.TrainConfig, *, resuming: bool, log_code: bool = 
 
     if log_code:
         wandb.run.log_code(epath.Path(__file__).parent.parent)
+
+
+def _host_local_arrays(tree):
+    """Pull a pytree of (possibly globally sharded) arrays into numpy, host-local part only.
+
+    In a multi-host run a batch array spans devices this host cannot address, so `np.asarray` on
+    it raises. Reassembling just the addressable shards gives this host's slice of the batch,
+    which is all the first-batch sanity-check visualization needs.
+    """
+
+    def to_numpy(arr):
+        shards = sorted(arr.addressable_shards, key=lambda s: s.index[0].start or 0)
+        return np.concatenate([np.asarray(s.data) for s in shards], axis=0)
+
+    return jax.tree.map(to_numpy, tree)
 
 
 def _load_weights_and_validate(loader: _weight_loaders.WeightLoader, params_shape: at.Params) -> at.Params:
@@ -192,8 +269,17 @@ def train_step(
 
 
 def main(config: _config.TrainConfig):
+    # Has to happen before any other JAX call -- see maybe_initialize_distributed().
+    distributed = maybe_initialize_distributed()
+    is_main = is_main_process()
+
     init_logging()
     logging.info(f"Running on: {platform.node()}")
+    if distributed:
+        logging.info(
+            f"Multi-host run: process {jax.process_index()}/{jax.process_count()}, "
+            f"{jax.local_device_count()} local / {jax.device_count()} global devices"
+        )
 
     if config.batch_size % jax.device_count() != 0:
         raise ValueError(
@@ -215,23 +301,30 @@ def main(config: _config.TrainConfig):
         overwrite=config.overwrite,
         resume=config.resume,
     )
-    init_wandb(config, resuming=resuming, enabled=config.wandb_enabled)
+    init_wandb(config, resuming=resuming, enabled=(config.wandb_enabled and is_main))
 
+    # Dataset construction hits the shared filesystem hard (episode metadata, video index) and
+    # can take minutes; keep the hosts together so a slow host doesn't trip the barrier that
+    # the first `next(data_iter)` implies.
+    sync("before_data_loader")
     data_loader = _data_loader.create_data_loader(
         config,
         sharding=data_sharding,
         shuffle=True,
     )
+    sync("after_data_loader")
     data_iter = iter(data_loader)
     batch = next(data_iter)
     logging.info(f"Initialized data loader:\n{training_utils.array_tree_to_info(batch)}")
 
     # Log images from first batch to sanity check.
-    images_to_log = [
-        wandb.Image(np.concatenate([np.array(img[i]) for img in batch[0].images.values()], axis=1))
-        for i in range(min(5, len(next(iter(batch[0].images.values())))))
-    ]
-    wandb.log({"camera_views": images_to_log}, step=0)
+    if is_main and config.wandb_enabled:
+        first_images = _host_local_arrays(batch[0].images)
+        images_to_log = [
+            wandb.Image(np.concatenate([np.array(img[i]) for img in first_images.values()], axis=1))
+            for i in range(min(5, len(next(iter(first_images.values())))))
+        ]
+        wandb.log({"camera_views": images_to_log}, step=0)
 
     train_state, train_state_sharding = init_train_state(config, init_rng, mesh, resume=resuming)
     jax.block_until_ready(train_state)
@@ -248,32 +341,45 @@ def main(config: _config.TrainConfig):
     )
 
     start_step = int(train_state.step)
-    pbar = tqdm.tqdm(
-        range(start_step, config.num_train_steps),
-        initial=start_step,
-        total=config.num_train_steps,
-        dynamic_ncols=True,
+    step_iter = range(start_step, config.num_train_steps)
+    # Only the main host draws a progress bar; on the others it would just interleave noise.
+    pbar = (
+        tqdm.tqdm(step_iter, initial=start_step, total=config.num_train_steps, dynamic_ncols=True) if is_main else None
     )
 
+    # Everything inside the loop that touches the (globally sharded / replicated) arrays runs on
+    # every host -- the metric reduction and the checkpoint save are collective, so skipping them
+    # on non-main hosts would hang the run. Only the reporting is main-only.
     infos = []
-    for step in pbar:
+    for step in pbar if pbar is not None else step_iter:
         with sharding.set_mesh(mesh):
             train_state, info = ptrain_step(train_rng, train_state, batch)
         infos.append(info)
         if step % config.log_interval == 0:
             stacked_infos = common_utils.stack_forest(infos)
             reduced_info = jax.device_get(jax.tree.map(jnp.mean, stacked_infos))
-            info_str = ", ".join(f"{k}={v:.4f}" for k, v in reduced_info.items())
-            pbar.write(f"Step {step}: {info_str}")
-            wandb.log(reduced_info, step=step)
+            if is_main:
+                info_str = ", ".join(f"{k}={v:.4f}" for k, v in reduced_info.items())
+                pbar.write(f"Step {step}: {info_str}")
+                if config.wandb_enabled:
+                    wandb.log(reduced_info, step=step)
             infos = []
         batch = next(data_iter)
 
         if (step % config.save_interval == 0 and step > start_step) or step == config.num_train_steps - 1:
             _checkpoints.save_state(checkpoint_manager, train_state, data_loader, step)
 
+    if pbar is not None:
+        pbar.close()
     logging.info("Waiting for checkpoint manager to finish")
     checkpoint_manager.wait_until_finished()
+
+    if distributed:
+        # Without an explicit barrier a fast host can tear down its coordinator client while
+        # another is still committing its checkpoint shards.
+        sync("before_shutdown")
+        jax.distributed.shutdown()
+    logging.info("Training finished")
 
 
 if __name__ == "__main__":

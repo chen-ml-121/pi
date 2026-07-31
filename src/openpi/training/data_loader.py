@@ -367,7 +367,21 @@ def create_torch_data_loader(
         else:
             local_batch_size = batch_size
     else:
+        if batch_size % jax.process_count() != 0:
+            raise ValueError(
+                f"Batch size {batch_size} must be divisible by the number of JAX processes {jax.process_count()}."
+            )
         local_batch_size = batch_size // jax.process_count()
+        if jax.process_count() > 1:
+            # Multi-host: every host feeds its own slice of the global batch, so the hosts have
+            # to read *disjoint* samples -- otherwise the global batch would contain duplicates.
+            sampler = JaxProcessDistributedSampler(
+                dataset_size=len(dataset),
+                num_replicas=jax.process_count(),
+                rank=jax.process_index(),
+                shuffle=shuffle,
+                seed=seed,
+            )
 
     logging.info(f"local_batch_size: {local_batch_size}")
     data_loader = TorchDataLoader(
@@ -426,6 +440,48 @@ def create_rlds_data_loader(
     return DataLoaderImpl(data_config, data_loader)
 
 
+class JaxProcessDistributedSampler(torch.utils.data.Sampler[int]):
+    """Splits dataset indices across JAX processes (one process per host).
+
+    Each host takes a strided slice of the (optionally shuffled) index list, so the
+    ``process_count`` local batches that make up a global batch never overlap. The permutation
+    is derived from ``(seed, epoch)``, which every host computes identically, so the slices stay
+    disjoint without any cross-host communication.
+    """
+
+    def __init__(
+        self,
+        dataset_size: int,
+        *,
+        num_replicas: int,
+        rank: int,
+        shuffle: bool,
+        seed: int,
+    ) -> None:
+        self._dataset_size = max(0, dataset_size)
+        self._num_replicas = max(1, num_replicas)
+        self._rank = max(0, rank)
+        self._shuffle = shuffle
+        self._seed = seed
+        self._epoch = 0
+
+    def __iter__(self):
+        indices = list(range(self._dataset_size))
+        if self._shuffle and self._dataset_size > 0:
+            g = torch.Generator()
+            # Same permutation on every host; the strided slice below is what differs.
+            g.manual_seed(self._seed + self._epoch)
+            indices = torch.randperm(self._dataset_size, generator=g).tolist()
+        self._epoch += 1
+        # Drop the tail so all hosts yield exactly the same number of indices -- an uneven split
+        # would let hosts drift apart in how many batches they produce per epoch.
+        usable = len(self) * self._num_replicas
+        return iter(indices[:usable][self._rank :: self._num_replicas])
+
+    def __len__(self) -> int:
+        return self._dataset_size // self._num_replicas
+
+
 class TorchDataLoader:
     """Torch data loader implementation."""
 
@@ -457,9 +513,10 @@ class TorchDataLoader:
                 execute in the main process.
             seed: The seed to use for shuffling the data.
         """
-        if jax.process_count() > 1:
-            raise NotImplementedError("Data loading with multiple processes is not supported.")
-
+        # Multi-host runs are supported: `create_torch_data_loader` hands us a per-host
+        # `sampler` (see JaxProcessDistributedSampler) plus the per-host `local_batch_size`, and
+        # `jax.make_array_from_process_local_data` below stitches the local batches into the
+        # globally-sharded arrays the train step expects.
         if len(dataset) < local_batch_size:
             raise ValueError(f"Local batch size ({local_batch_size}) is larger than the dataset size ({len(dataset)}).")
 

@@ -979,16 +979,30 @@ _CONFIGS = [
         batch_size=256,
         num_workers=16
     ),
-    # Dual-arm (bimanual) franka, three-camera setup. Mirrors ``pi05_flexiv`` but reads the
-    # already-converted LeRobot dataset at ``franka_dual_v21/arrange_vegetables`` (16-dim
-    # state/action, cameras left_camera / middle_zed / right_camera).
+    # Dual-arm (bimanual) franka, three-camera setup. Mirrors ``pi05_flexiv`` but reads an
+    # already-converted LeRobot v2.1 dataset (16-dim state/action, cameras left_camera /
+    # middle_zed / right_camera).
+    #
+    # On 2026-07-31 the franka_dual datasets were consolidated under
+    # ``franka_dual_datasets/{teleop,umi}/.../lerobot_v21/`` and the flat pre-reorg
+    # directories (``franka_dual_umi_new_v21/``, ``franka_dual_v21/``) were deleted, so
+    # repo_id points at the new location. HF_LEROBOT_HOME stays the shared data root.
     TrainConfig(
         name="pi05_franka_dual",
         model=pi0_config.Pi0Config(pi05=True),
         data=FrankaDualDataConfig(
-            repo_id="franka_dual_umi_new_v21/arrange_the_fruits_new_new",
-            # repo_id="franka_dual_v21/arrange_vegetables_new",
+            repo_id="franka_dual_datasets/umi/batch2_20260729/lerobot_v21/arrange_the_fruits_new_new",
+            # Other converted sets under the same root, e.g.
+            #   franka_dual_datasets/umi/batch2_20260729/lerobot_v21/_merged_new     (96 eps)
+            #   franka_dual_datasets/umi/batch3_20260731/lerobot_v21/_merged         (94 eps)
+            #   franka_dual_datasets/teleop/lerobot_v21/arrange_vegetables_new       (60 eps)
+            # Each needs its own norm stats -- see asset_id below.
             base_config=DataConfig(prompt_from_task=True),
+            # asset_id is pinned to the pre-reorg name so the norm stats already computed for
+            # this exact dataset (assets/pi05_franka_dual/franka_dual_umi_new_v21/
+            # arrange_the_fruits_new_new/norm_stats.json) keep resolving. Without this,
+            # asset_id defaults to repo_id and the stats would appear missing.
+            assets=AssetsConfig(asset_id="franka_dual_umi_new_v21/arrange_the_fruits_new_new"),
             # Disabled so training normalizes *raw* (absolute) actions, matching the
             # pre-computed norm_stats.json (derived from the LeRobot stats.json, which is
             # over raw actions). If you turn this back on, you must recompute norm stats
