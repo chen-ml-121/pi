@@ -9,6 +9,7 @@ from typing_extensions import override
 
 from openpi.models import model as _model
 from openpi.models import pi0_config
+from openpi.models import rtc as _rtc
 import openpi.models.gemma as _gemma
 import openpi.models.siglip as _siglip
 from openpi.shared import array_typing as at
@@ -221,6 +222,9 @@ class Pi0(_model.BaseModel):
         *,
         num_steps: int | at.Int[at.Array, ""] = 10,
         noise: at.Float[at.Array, "b ah ad"] | None = None,
+        previous_actions: at.Float[at.Array, "b ph ad"] | None = None,
+        inference_delay: at.Int[at.Array, ""] | None = None,
+        rtc_config: _rtc.RTCConfig | None = None,
     ) -> _model.Actions:
         observation = _model.preprocess_observation(None, observation, train=False)
         # note that we use the convention more common in diffusion literature, where t=1 is noise and t=0 is the target
@@ -236,8 +240,7 @@ class Pi0(_model.BaseModel):
         positions = jnp.cumsum(prefix_mask, axis=1) - 1
         _, kv_cache = self.PaliGemma.llm([prefix_tokens, None], mask=prefix_attn_mask, positions=positions)
 
-        def step(carry):
-            x_t, time = carry
+        def denoise(x_t, time):
             suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(
                 observation, x_t, jnp.broadcast_to(time, batch_size)
             )
@@ -267,6 +270,25 @@ class Pi0(_model.BaseModel):
             )
             assert prefix_out is None
             v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
+
+            return v_t
+
+        def step(carry):
+            x_t, time = carry
+            denoise_at_time = lambda value: denoise(value, time)
+            if rtc_config is not None and rtc_config.enabled:
+                if inference_delay is None:
+                    raise ValueError("inference_delay is required when RTC is enabled")
+                v_t = _rtc.guided_velocity(
+                    x_t,
+                    time,
+                    denoise_at_time,
+                    previous_actions,
+                    inference_delay,
+                    rtc_config,
+                )
+            else:
+                v_t = denoise_at_time(x_t)
 
             return x_t + dt * v_t, time + dt
 

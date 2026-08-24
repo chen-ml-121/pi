@@ -15,6 +15,7 @@ from typing_extensions import override
 
 from openpi import transforms as _transforms
 from openpi.models import model as _model
+from openpi.models import rtc as _rtc
 from openpi.shared import array_typing as at
 from openpi.shared import nnx_utils
 
@@ -33,6 +34,7 @@ class Policy(BasePolicy):
         metadata: dict[str, Any] | None = None,
         pytorch_device: str = "cpu",
         is_pytorch: bool = False,
+        rtc_config: _rtc.RTCConfig | None = None,
     ):
         """Initialize the Policy.
 
@@ -54,6 +56,18 @@ class Policy(BasePolicy):
         self._metadata = metadata or {}
         self._is_pytorch_model = is_pytorch
         self._pytorch_device = pytorch_device
+        self._rtc_config = rtc_config
+        if rtc_config is not None and rtc_config.enabled:
+            self._metadata = {
+                **self._metadata,
+                "rtc": {
+                    "enabled": True,
+                    "execution_horizon": rtc_config.execution_horizon,
+                    "max_guidance_weight": rtc_config.max_guidance_weight,
+                    "prefix_attention_schedule": rtc_config.prefix_attention_schedule.value,
+                    "action_horizon": model.action_horizon,
+                },
+            }
 
         if self._is_pytorch_model:
             self._model = self._model.to(pytorch_device)
@@ -68,7 +82,22 @@ class Policy(BasePolicy):
     def infer(self, obs: dict, *, noise: np.ndarray | None = None) -> dict:  # type: ignore[misc]
         # Make a copy since transformations may modify the inputs in place.
         inputs = jax.tree.map(lambda x: x, obs)
+        rtc_request = inputs.pop("_rtc", None)
+        if rtc_request is not None:
+            if self._is_pytorch_model:
+                raise NotImplementedError("RTC is currently implemented for JAX policies only")
+            if self._rtc_config is None or not self._rtc_config.enabled:
+                raise ValueError("This policy server was not started with RTC enabled")
+            previous_actions = rtc_request.get("previous_actions")
+            if previous_actions is not None:
+                previous_actions = np.asarray(previous_actions)
+                if previous_actions.ndim != 2:
+                    raise ValueError("_rtc.previous_actions must have shape (time, action_dim)")
+                # Normalize and pad old actions through the exact same transforms
+                # used during training before applying RTC guidance.
+                inputs["actions"] = previous_actions
         inputs = self._input_transform(inputs)
+        normalized_previous_actions = inputs.pop("actions", None) if rtc_request is not None else None
         if not self._is_pytorch_model:
             # Make a batch and convert to jax.Array.
             inputs = jax.tree.map(lambda x: jnp.asarray(x)[np.newaxis, ...], inputs)
@@ -80,6 +109,28 @@ class Policy(BasePolicy):
 
         # Prepare kwargs for sample_actions
         sample_kwargs = dict(self._sample_kwargs)
+        if rtc_request is not None:
+            inference_delay = int(rtc_request["inference_delay"])
+            if not 0 <= inference_delay <= self._rtc_config.execution_horizon:
+                raise ValueError(
+                    f"RTC inference_delay must be between 0 and {self._rtc_config.execution_horizon}, "
+                    f"got {inference_delay}"
+                )
+            if self._rtc_config.execution_horizon > self._model.action_horizon - inference_delay:
+                raise ValueError(
+                    "RTC requires execution_horizon <= action_horizon - inference_delay; "
+                    f"got {self._rtc_config.execution_horizon} > "
+                    f"{self._model.action_horizon - inference_delay}"
+                )
+            sample_kwargs.update(
+                previous_actions=(
+                    None
+                    if normalized_previous_actions is None
+                    else jnp.asarray(normalized_previous_actions)[None, ...]
+                ),
+                inference_delay=jnp.asarray(inference_delay, dtype=jnp.int32),
+                rtc_config=self._rtc_config,
+            )
         if noise is not None:
             noise = torch.from_numpy(noise).to(self._pytorch_device) if self._is_pytorch_model else jnp.asarray(noise)
 
@@ -103,6 +154,12 @@ class Policy(BasePolicy):
         outputs["policy_timing"] = {
             "infer_ms": model_time * 1000,
         }
+        if rtc_request is not None:
+            outputs["rtc"] = {
+                "enabled": True,
+                "inference_delay": inference_delay,
+                "execution_horizon": self._rtc_config.execution_horizon,
+            }
         return outputs
 
     @property

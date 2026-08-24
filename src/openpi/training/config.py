@@ -457,13 +457,13 @@ class FrankaDualDataConfig(DataConfigFactory):
         # The repack transform maps the dataset's camera keys onto the generic keys the
         # policy transforms expect. cam1 -> third-person (middle zed), cam2 -> left wrist,
         # cam3 -> right wrist.
-        # cam1 (middle zed / third-person) is disabled -- we train without the middle view,
+        # cam1 (middle zed / third-person) is enabled for three-camera training,
         # so it is not remapped here and never reaches the policy transforms.
         repack_transform = _transforms.Group(
             inputs=[
                 _transforms.RepackTransform(
                     {
-                        # "observation.images.cam1": "observation.images.middle_zed",
+                        "observation.images.cam1": "observation.images.middle_zed",
                         "observation.images.cam2": "observation.images.left_camera",
                         "observation.images.cam3": "observation.images.right_camera",
                         "observation.state": "observation.state",
@@ -491,6 +491,59 @@ class FrankaDualDataConfig(DataConfigFactory):
 
         model_transforms = ModelTransformFactory()(model_config)
 
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            repack_transforms=repack_transform,
+            data_transforms=data_transforms,
+            model_transforms=model_transforms,
+            action_sequence_keys=self.action_sequence_keys,
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class FrankaDualUmiDataConfig(DataConfigFactory):
+    """Dual-arm 16D joint data captured by UMI with two wrist cameras.
+
+    ``repo_id`` points at a date directory containing multiple immutable
+    LeRobot v3 session directories.  The loader concatenates those sessions at
+    runtime.  group0 is the left wrist view and group1 is the right wrist view;
+    the absent middle/base camera is represented by a masked Pi0 image slot.
+    """
+
+    extra_delta_transform: bool = False
+    action_sequence_keys: Sequence[str] = ("action",)
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        repack_transform = _transforms.Group(
+            inputs=[
+                _transforms.RepackTransform(
+                    {
+                        "observation.images.cam2": "observation.images.group0",
+                        "observation.images.cam3": "observation.images.group1",
+                        "observation.state": "observation.state",
+                        "actions": "action",
+                        "prompt": "prompt",
+                    }
+                )
+            ]
+        )
+        data_transforms = _transforms.Group(
+            inputs=[
+                franka_dual_policy.FrankaDualInputs(
+                    model_type=model_config.model_type,
+                    include_base_camera=False,
+                )
+            ],
+            outputs=[franka_dual_policy.FrankaDualOutputs()],
+        )
+        if self.extra_delta_transform:
+            delta_action_mask = _transforms.make_bool_mask(7, -1, 7, -1)
+            data_transforms = data_transforms.push(
+                inputs=[_transforms.DeltaActions(delta_action_mask)],
+                outputs=[_transforms.AbsoluteActions(delta_action_mask)],
+            )
+        model_transforms = ModelTransformFactory()(model_config)
         return dataclasses.replace(
             self.create_base_config(assets_dirs, model_config),
             repack_transforms=repack_transform,
@@ -710,6 +763,11 @@ class TrainConfig:
 
     # How often (in steps) to log training metrics.
     log_interval: int = 100
+    # Episode-level validation settings. A split of 0 disables validation.
+    validation_split: float = 0.0
+    validation_seed: int = 123
+    validation_interval: int = 1000
+    validation_steps: int = 100
     # How often (in steps) to save checkpoints.
     save_interval: int = 1000
     # If set, any existing checkpoints matching step % keep_period == 0 will not be deleted.
@@ -863,6 +921,131 @@ _CONFIGS = [
         weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
         # Default (2) starves the GPUs on this 128-core box: mp4 decode can't keep up and utilization sawtooths. 32 workers (~8 per 4090) saturates them.
         num_workers=32,
+    ),
+    # LoRA fine-tuning for the local 8.20 dual-arm Franka LeRobot dataset.
+    # The model keeps the pi05 base action dimension (32); the dual-arm transforms
+    # pad the dataset's 16-dim state/actions and return the first 16 action dims.
+    TrainConfig(
+        name="pi05_franka_dual_lora",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_dim=32,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ),
+        data=FrankaDualDataConfig(
+            repo_id="data/gello/8.20",
+            assets=AssetsConfig(
+                assets_dir="./assets/pi05_franka_dual_lora",
+                asset_id="8.20",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            # 8.20 stores absolute joint-position actions; keep the extra delta transform off.
+            extra_delta_transform=False,
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        freeze_filter=pi0_config.Pi0Config(
+            pi05=True,
+            action_dim=32,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ).get_freeze_filter(),
+        ema_decay=None,
+        num_workers=32,
+        validation_split=0.2,
+        validation_seed=123,
+        validation_interval=1000,
+        validation_steps=100,
+    ),
+    # Explicit name for the preserved 8.20 Gello training/inference pipeline.
+    # It shares the already-computed normalization statistics with the legacy
+    # pi05_franka_dual_lora config so existing checkpoints remain usable.
+    TrainConfig(
+        name="pi05_franka_dual_gello_lora",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_dim=32,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ),
+        data=FrankaDualDataConfig(
+            repo_id="data/gello/8.20",
+            assets=AssetsConfig(
+                assets_dir="./assets/pi05_franka_dual_lora",
+                asset_id="8.20",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        freeze_filter=pi0_config.Pi0Config(
+            pi05=True,
+            action_dim=32,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ).get_freeze_filter(),
+        ema_decay=None,
+        num_workers=32,
+        validation_split=0.2,
+        validation_seed=123,
+        validation_interval=1000,
+        validation_steps=100,
+    ),
+    # UMI 8.24: five sessions x ten episodes, all 50 episodes used for training.
+    # It matches the Gello LoRA/model/optimizer defaults but has two wrist views
+    # and deliberately disables validation.
+    TrainConfig(
+        name="pi05_franka_dual_umi_lora",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_dim=32,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ),
+        data=FrankaDualUmiDataConfig(
+            repo_id="data/umi/8.24",
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        freeze_filter=pi0_config.Pi0Config(
+            pi05=True,
+            action_dim=32,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ).get_freeze_filter(),
+        ema_decay=None,
+        num_workers=32,
+        validation_split=0.0,
+        validation_steps=0,
+    ),
+    # Processed variant of UMI 8.24.  Keep every optimization, model, camera,
+    # batching, and no-validation setting identical to the original UMI run;
+    # only the dataset and asset/checkpoint namespaces differ.
+    TrainConfig(
+        name="pi05_franka_dual_umi_processed_lora",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_dim=32,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ),
+        data=FrankaDualUmiDataConfig(
+            repo_id="data/umi/8.24_processed",
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        freeze_filter=pi0_config.Pi0Config(
+            pi05=True,
+            action_dim=32,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ).get_freeze_filter(),
+        ema_decay=None,
+        num_workers=32,
+        validation_split=0.0,
+        validation_steps=0,
     ),
     # Single-arm STELLAR handheld-gripper capture (FastUMI rig), one wrist camera, 8-dim EEF state/action.
     # Reads the LeRobot v2.1 dataset at ``data/stellar_v21/Stacked_squares_of_the_same_color`` (100 episodes / 134k frames @ 60fps), so HF_LEROBOT_HOME has to point at that ``data`` root -- scripts/train_stellar.sh and scripts/compute_norm_stats_stellar.sh both set it.

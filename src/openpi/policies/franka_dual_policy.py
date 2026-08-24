@@ -18,8 +18,8 @@ def make_franka_dual_example() -> dict:
     """
     return {
         "observation.state": np.random.rand(16),
-        # cam1 (middle / third-person view) disabled -- training without the middle view.
-        # "observation.images.cam1": np.random.randint(256, size=(224, 224, 3), dtype=np.uint8),
+        # cam1 (middle / third-person view) enabled for three-camera training.
+        "observation.images.cam1": np.random.randint(256, size=(224, 224, 3), dtype=np.uint8),
         "observation.images.cam2": np.random.randint(256, size=(224, 224, 3), dtype=np.uint8),
         "observation.images.cam3": np.random.randint(256, size=(224, 224, 3), dtype=np.uint8),
         "prompt": "do something",
@@ -47,19 +47,25 @@ class FrankaDualInputs(transforms.DataTransformFn):
     # Determines which model will be used.
     # Do not change this for your own dataset.
     model_type: _model.ModelType
+    include_base_camera: bool = True
 
     def __call__(self, data: dict) -> dict:
         # Possibly need to parse images to uint8 (H,W,C) since LeRobot automatically
         # stores as float32 (C,H,W), gets skipped for policy inference.
         # cam1 -> base (third-person), cam2 -> left wrist, cam3 -> right wrist.
-        # cam1 (middle / third-person zed) is disabled -- we train without the middle view.
-        # base_image = _parse_image(data["observation.images.cam1"])
+        # cam1 (middle / third-person zed) is enabled for three-camera training.
         wrist_image_1 = _parse_image(data["observation.images.cam2"])
         wrist_image_2 = _parse_image(data["observation.images.cam3"])
+        if self.include_base_camera:
+            base_image = _parse_image(data["observation.images.cam1"])
+        else:
+            # Pi0 has a fixed three-slot image interface.  UMI provides only the
+            # two wrist views, so preserve the base slot shape but mask every
+            # token from it out of attention.
+            base_image = np.zeros_like(wrist_image_1)
 
         # The model always expects a base_0_rgb slot (see model.IMAGE_KEYS), so we keep the
         # slot but feed a zero image and mask it out (np.False_) instead of removing it.
-        base_image = np.zeros_like(wrist_image_1)
 
         # Create inputs dict. Do not change the keys in the dict below.
         inputs = {
@@ -70,8 +76,7 @@ class FrankaDualInputs(transforms.DataTransformFn):
                 "right_wrist_0_rgb": wrist_image_2,
             },
             "image_mask": {
-                # base_0_rgb (middle view) masked out -- training without the middle view.
-                "base_0_rgb": np.False_,
+                "base_0_rgb": np.bool_(self.include_base_camera),
                 "left_wrist_0_rgb": np.True_,
                 # Both wrist cameras are real images for the dual-arm franka setup.
                 "right_wrist_0_rgb": np.True_,

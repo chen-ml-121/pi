@@ -10,6 +10,7 @@ from etils import epath
 import jax
 import orbax.checkpoint as ocp
 import orbax.checkpoint.future as future
+from jax.experimental import multihost_utils
 
 from openpi.shared import array_typing as at
 import openpi.shared.normalize as _normalize
@@ -22,20 +23,23 @@ def initialize_checkpoint_dir(
 ) -> tuple[ocp.CheckpointManager, bool]:
     checkpoint_dir = epath.Path(checkpoint_dir).resolve()
     resuming = False
-    if checkpoint_dir.exists():
-        if overwrite:
-            checkpoint_dir.rmtree()
-            checkpoint_dir.mkdir(parents=True, exist_ok=True)
-            logging.info(f"Wiped checkpoint directory {checkpoint_dir}")
-        elif resume:
-            resuming = True
-        else:
-            raise FileExistsError(
-                f"Checkpoint directory {checkpoint_dir} already exists. Use --overwrite or --resume "
-                "to indicate how to handle it."
-            )
-
-    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    directory_exists = checkpoint_dir.exists()
+    if directory_exists and resume:
+        resuming = True
+    if directory_exists and not overwrite and not resume:
+        raise FileExistsError(
+            f"Checkpoint directory {checkpoint_dir} already exists. Use --overwrite or --resume "
+            "to indicate how to handle it."
+        )
+    if jax.process_index() == 0:
+        if directory_exists:
+            if overwrite:
+                checkpoint_dir.rmtree()
+                checkpoint_dir.mkdir(parents=True, exist_ok=True)
+                logging.info(f"Wiped checkpoint directory {checkpoint_dir}")
+        checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    if jax.process_count() > 1:
+        multihost_utils.sync_global_devices("checkpoint_dir_initialized")
 
     mngr = ocp.CheckpointManager(
         checkpoint_dir,
@@ -60,6 +64,36 @@ def initialize_checkpoint_dir(
         resuming = False
 
     return mngr, resuming
+
+
+def initialize_best_checkpoint_dir(
+    checkpoint_dir: epath.Path | str, *, overwrite: bool
+) -> tuple[ocp.CheckpointManager, epath.Path]:
+    """Create a separate manager that retains only the best validation checkpoint."""
+    checkpoint_dir = epath.Path(checkpoint_dir).resolve()
+    best_dir = checkpoint_dir.parent / f"{checkpoint_dir.name}_best"
+    if jax.process_index() == 0:
+        if overwrite and best_dir.exists():
+            best_dir.rmtree()
+        best_dir.mkdir(parents=True, exist_ok=True)
+    if jax.process_count() > 1:
+        multihost_utils.sync_global_devices("best_checkpoint_dir_initialized")
+
+    mngr = ocp.CheckpointManager(
+        best_dir,
+        item_handlers={
+            "assets": CallbackHandler(),
+            "train_state": ocp.PyTreeCheckpointHandler(),
+            "params": ocp.PyTreeCheckpointHandler(),
+        },
+        options=ocp.CheckpointManagerOptions(
+            max_to_keep=1,
+            keep_period=None,
+            create=False,
+            async_options=ocp.AsyncOptions(timeout_secs=7200),
+        ),
+    )
+    return mngr, best_dir
 
 
 def save_state(
