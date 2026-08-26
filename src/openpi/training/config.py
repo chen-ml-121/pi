@@ -1047,6 +1047,35 @@ _CONFIGS = [
         validation_split=0.0,
         validation_steps=0,
     ),
+    # Relative-joint ablation for UMI 8.24_processed.  The two 7D arm targets
+    # are expressed relative to the observation state that anchors each action
+    # chunk; the two gripper dimensions remain absolute.  Keep this experiment
+    # isolated from the absolute-action assets and checkpoints.
+    TrainConfig(
+        name="pi05_franka_dual_umi_processed_relative_lora",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_dim=32,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ),
+        data=FrankaDualUmiDataConfig(
+            repo_id="data/umi/8.24_processed",
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=True,
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        freeze_filter=pi0_config.Pi0Config(
+            pi05=True,
+            action_dim=32,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ).get_freeze_filter(),
+        ema_decay=None,
+        num_workers=32,
+        validation_split=0.0,
+        validation_steps=0,
+    ),
     # Single-arm STELLAR handheld-gripper capture (FastUMI rig), one wrist camera, 8-dim EEF state/action.
     # Reads the LeRobot v2.1 dataset at ``data/stellar_v21/Stacked_squares_of_the_same_color`` (100 episodes / 134k frames @ 60fps), so HF_LEROBOT_HOME has to point at that ``data`` root -- scripts/train_stellar.sh and scripts/compute_norm_stats_stellar.sh both set it.
     TrainConfig(
